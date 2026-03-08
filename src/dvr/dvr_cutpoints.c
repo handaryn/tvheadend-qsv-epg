@@ -302,9 +302,15 @@ dvr_cutpoint_delete_files (const char *s)
             dvr_cutpoint_extra_files[i - ARRAY_SIZE(dvr_cutpoint_parsers)];
 
     strcpy(path, s);
-    if ((dot = (strrchr(path, '.') + 1)))
-      *dot = 0;
-
+    dot = strrchr(path, '.');
+    if (dot && strchr(dot, '/')) dot = NULL; // Dot is in a directory, that doesn't count
+    if (dot) {
+      /* keep the dot, truncate after it */
+      *(dot + 1) = '\0';
+    } else {
+      /* add a dot so we get "base.ext" */
+      strcat(path, ".");
+    }
     strcat(path, ext);
 
     /* Delete File */
