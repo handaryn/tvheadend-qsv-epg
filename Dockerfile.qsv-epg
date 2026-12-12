@@ -1,0 +1,90 @@
+# ==============================================================================
+# Stage 1: Build FFmpeg 7.0.2 with Intel QSV (oneVPL) + VAAPI on Alpine 3.20
+# ==============================================================================
+FROM alpine:3.20 AS ffmpeg-builder
+
+RUN apk add --no-cache \
+    build-base git pkgconfig nasm yasm \
+    libva-dev onevpl-dev x264-dev x265-dev libvpx-dev \
+    lame-dev opus-dev libass-dev freetype-dev openssl-dev zlib-dev
+
+WORKDIR /src
+RUN git clone --depth 1 --branch n7.0.2 https://github.com/FFmpeg/FFmpeg.git ffmpeg
+
+WORKDIR /src/ffmpeg
+RUN ./configure \
+    --prefix=/usr/local \
+    --enable-gpl --enable-nonfree --enable-shared --enable-pic \
+    --enable-vaapi --enable-libvpl \
+    --enable-libx264 --enable-libx265 --enable-libvpx \
+    --enable-libmp3lame --enable-libopus --enable-libass \
+    --enable-libfreetype --enable-openssl --disable-doc && \
+    make -j$(nproc) && make install
+
+# ==============================================================================
+# Stage 2: Build Custom Tvheadend (Native Intel QSV + EPG Hub Improvements)
+# ==============================================================================
+FROM alpine:3.20 AS tvh-builder
+
+COPY --from=ffmpeg-builder /usr/local /usr/local
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
+    LD_LIBRARY_PATH=/usr/local/lib
+
+RUN apk add --no-cache \
+    avahi-dev bash bsd-compat-headers build-base cmake coreutils \
+    dbus-dev findutils gettext-dev git gnu-libiconv-dev \
+    libdvbcsa-dev libhdhomerun-dev libva-dev onevpl-dev \
+    libvpx-dev linux-headers musl-dev openssl-dev>3 opus-dev \
+    pcre2-dev pcre-dev pngquant python3 uriparser-dev wget \
+    x264-dev x265-dev zlib-dev lame-dev libass-dev freetype-dev
+
+WORKDIR /src
+COPY . /src/
+
+RUN git config --global --add safe.directory /src && \
+    ./configure \
+        --prefix=/usr/local \
+        --disable-doc \
+        --disable-execinfo \
+        --disable-ffmpeg_static \
+        --disable-hdhomerun_static \
+        --disable-libfdkaac_static \
+        --disable-libmfx_static \
+        --disable-libopus_static \
+        --disable-libtheora_static \
+        --disable-libvorbis_static \
+        --disable-libvpx_static \
+        --disable-libx264_static \
+        --disable-libx265_static \
+        --enable-bundle \
+        --enable-dvbcsa \
+        --enable-hdhomerun_client \
+        --enable-libav \
+        --enable-vaapi \
+        --enable-qsv \
+        --enable-pngquant \
+        --python=python3 && \
+    make -j$(nproc) && \
+    make DESTDIR=/tvheadend install
+
+# ==============================================================================
+# Stage 3: Final Runtime Image (Intel Arc QSV + Custom Tvheadend)
+# ==============================================================================
+FROM alpine:3.20
+
+EXPOSE 9981 9982
+
+RUN apk add --no-cache \
+    avahi-libs bash curl dbus-libs gettext-libs gnu-libiconv-libs \
+    intel-media-driver libass libdvbcsa libhdhomerun libva libva-utils \
+    libvpx onevpl onevpl-libs openssl opus pcre pcre2 python3 \
+    uriparser x264-libs x265-libs zlib lame-libs freetype
+
+COPY --from=ffmpeg-builder /usr/local /usr/local
+COPY --from=tvh-builder /tvheadend/usr/local /usr/local
+
+ENV LD_LIBRARY_PATH=/usr/local/lib \
+    LIBVA_DRIVER_NAME=iHD
+
+VOLUME ["/config", "/recordings"]
+ENTRYPOINT ["/usr/local/bin/tvheadend", "-c", "/config"]
