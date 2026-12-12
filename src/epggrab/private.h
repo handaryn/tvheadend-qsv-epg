@@ -50,6 +50,8 @@ int  epggrab_channel_match_epgid ( epggrab_channel_t *ec, struct channel *ch );
 int  epggrab_channel_match_name ( epggrab_channel_t *ec, struct channel *ch );
 int  epggrab_channel_match_number ( epggrab_channel_t *ec, struct channel *ch );
 
+void epggrab_channel_module_rematch ( epggrab_module_t *mod );
+
 epggrab_channel_t *epggrab_channel_create
   ( epggrab_module_t *owner, htsmsg_t *conf, const char *uuid );
 

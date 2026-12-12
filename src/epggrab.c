@@ -248,6 +248,7 @@ static void _epggrab_load ( void )
         map = htsmsg_field_get_map(f);
         if (mod && map) {
           idnode_load(&mod->idnode, map);
+          mod->match_changed = 0;
           epggrab_activate_module(mod, mod->enabled);
         }
       }
@@ -363,6 +364,10 @@ const idclass_t epggrab_class = {
       {
          .name   = N_("OTA (Over-the-air) Genre Translation"),
          .number = 4,
+      },
+      {
+         .name   = N_("XMLTV Post-processing"),
+         .number = 5,
       },
     {}
   },
@@ -506,6 +511,40 @@ const idclass_t epggrab_class = {
       .opts   = PO_MULTILINE | PO_EXPERT,
       .group  = 4,
     },
+    {
+      .type   = PT_STR,
+      .id     = "postproc_cmd",
+      .name   = N_("Post-processing command"),
+      .desc   = N_("Command used to filter the XMLTV data of the internal "
+                   "and external grabbers which do not define their own "
+                   "command. The data are passed on standard input and "
+                   "the modified UTF-8 XMLTV document must be written to "
+                   "standard output. Leave empty to disable."),
+      .off    = offsetof(epggrab_conf_t, postproc_cmd),
+      .opts   = PO_EXPERT,
+      .group  = 5,
+    },
+    {
+      .type   = PT_U32,
+      .id     = "postproc_timeout",
+      .name   = N_("Post-processing timeout (seconds)"),
+      .desc   = N_("Maximum time the post-processing command may run."),
+      .off    = offsetof(epggrab_conf_t, postproc_timeout),
+      .def.u32 = 60,
+      .opts   = PO_EXPERT,
+      .group  = 5,
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "postproc_abort_on_fail",
+      .name   = N_("Drop data on post-processing failure"),
+      .desc   = N_("If the post-processing command fails or times out, "
+                   "drop the grabbed data. Otherwise the original "
+                   "(unmodified) data are used."),
+      .off    = offsetof(epggrab_conf_t, postproc_abort_on_fail),
+      .opts   = PO_EXPERT,
+      .group  = 5,
+    },
     {}
   }
 };
@@ -546,6 +585,9 @@ void epggrab_init ( void )
   epggrab_conf.epgdb_periodicsave = 0;
   epggrab_conf.epgdb_saveafterimport = 0;
   epggrab_conf.epgdb_processparentallabels = 0;
+  epggrab_conf.postproc_cmd       = NULL;
+  epggrab_conf.postproc_timeout   = 60;
+  epggrab_conf.postproc_abort_on_fail = 0;
 
   epggrab_cron_multi              = NULL;
 
@@ -615,6 +657,8 @@ void epggrab_done ( void )
     free((void *)mod->id);
     free((void *)mod->saveid);
     free((void *)mod->name);
+    htsmsg_destroy(mod->match_tags);
+    free(mod->postproc_cmd);
     free(mod);
   }
   epggrab_ota_shutdown();
@@ -627,6 +671,8 @@ void epggrab_done ( void )
   epggrab_cron_multi = NULL;
   free(epggrab_conf.ota_cron);
   epggrab_conf.ota_cron = NULL;
+  free(epggrab_conf.postproc_cmd);
+  epggrab_conf.postproc_cmd = NULL;
   epggrab_channel_done();
   memoryinfo_unregister(&epggrab_data_memoryinfo);
   tvh_mutex_unlock(&global_lock);

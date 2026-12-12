@@ -26,6 +26,7 @@
 #include "epggrab/private.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <string.h>
 
 struct epggrab_channel_queue epggrab_channel_entries;
@@ -36,10 +37,58 @@ SKEL_DECLARE(epggrab_channel_skel, epggrab_channel_t);
  * EPG Grab Channel functions
  * *************************************************************************/
 
+#define EPGGRAB_NAME_MAX           256
+#define EPGGRAB_NAME_TOKENS         32
+
+/* Match scores, higher is better */
+#define EPGGRAB_SCORE_EXACT        100 ///< Exact (case-insensitive) / key match
+#define EPGGRAB_SCORE_NORMALIZED    90 ///< Equal normalized names
+#define EPGGRAB_SCORE_FUZZY_MAX     80 ///< Upper bound for fuzzy matches
+#define EPGGRAB_SCORE_FUZZY_MIN     60 ///< Fuzzy match acceptance threshold
+
+/* Match keys */
+#define EPGGRAB_KEY_EPGID          (1<<0)
+#define EPGGRAB_KEY_NAME           (1<<1)
+#define EPGGRAB_KEY_NUMBER         (1<<2)
+
+/* Auto-link passes (priority order) */
+static const int epggrab_channel_match_passes[] = {
+  EPGGRAB_KEY_EPGID,
+  EPGGRAB_KEY_NAME,
+  EPGGRAB_KEY_NUMBER
+};
+
 static inline int
 is_paired( epggrab_channel_t *ec )
 {
-  return ec->only_one && LIST_FIRST(&ec->channels);
+  if (LIST_FIRST(&ec->channels) == NULL)
+    return 0;
+  return ec->only_one || !ec->mod->match_variants;
+}
+
+/* Check if the channel carries at least one of the module scope tags */
+static int
+epggrab_channel_in_tag_scope ( epggrab_module_t *mod, channel_t *ch )
+{
+  htsmsg_field_t *f;
+  idnode_list_mapping_t *ilm;
+  channel_tag_t *ct;
+  const char *uuid;
+  int scoped = 0;
+
+  if (mod->match_tags == NULL)
+    return 1;
+  HTSMSG_FOREACH(f, mod->match_tags) {
+    if ((uuid = htsmsg_field_get_str(f)) == NULL)
+      continue;
+    if ((ct = channel_tag_find_by_uuid(uuid)) == NULL)
+      continue; /* removed tag, ignore */
+    scoped = 1;
+    LIST_FOREACH(ilm, &ch->ch_ctms, ilm_in2_link)
+      if (ilm->ilm_in1 == &ct->ct_id)
+        return 1;
+  }
+  return !scoped;
 }
 
 static inline int
@@ -51,60 +100,376 @@ epggrab_channel_check ( epggrab_channel_t *ec, channel_t *ch )
     return 0;
   if (is_paired(ec))
     return 0; // ignore already paired
+  if (!epggrab_channel_in_tag_scope(ec->mod, ch))
+    return 0;
   return 1;
+}
+
+/* **************************************************************************
+ * Channel name normalization
+ * *************************************************************************/
+
+/* Quality / format decorations dropped from normalized names */
+static const char *epggrab_name_drop_tokens[] = {
+  "hd", "sd", "fhd", "uhd", "4k", NULL
+};
+
+static int
+epggrab_name_token_drop ( const char *t, size_t len )
+{
+  const char **p;
+  size_t i;
+
+  for (p = epggrab_name_drop_tokens; *p; p++)
+    if (strlen(*p) == len && !strncmp(*p, t, len))
+      return 1;
+  /* frame rate: 25fps, 50fps, 60fps ... */
+  if (len > 3 && !strncmp(t + len - 3, "fps", 3)) {
+    for (i = 0; i < len - 3; i++)
+      if (!isdigit((unsigned char)t[i]))
+        return 0;
+    return 1;
+  }
+  return 0;
+}
+
+static inline int
+epggrab_name_is_word ( unsigned char c )
+{
+  return isalnum(c) || c >= 0x80;
+}
+
+/* Skip a country prefix like "UK:", "DE |", "US - ", "[UK]" or "(DE)" */
+static const char *
+epggrab_name_skip_country ( const char *s )
+{
+  const char *p = s, *q;
+  char close;
+
+  while (*p == ' ')
+    p++;
+  if (p[0] == '[' || p[0] == '(') {
+    close = p[0] == '[' ? ']' : ')';
+    if (!isalpha((unsigned char)p[1]) || !isalpha((unsigned char)p[2]))
+      return s;
+    if (p[3] == close)
+      q = p + 4;
+    else if (isalpha((unsigned char)p[3]) && p[4] == close)
+      q = p + 5;
+    else
+      return s;
+  } else if (isupper((unsigned char)p[0]) && isupper((unsigned char)p[1])) {
+    q = p + 2;
+    if (*q == ':' || *q == '|') {
+      q++;
+    } else if (*q == ' ') {
+      while (*q == ' ') q++;
+      if ((*q != ':' && *q != '|' && *q != '-') || q[1] != ' ')
+        return s;
+      q++;
+    } else {
+      return s;
+    }
+  } else {
+    return s;
+  }
+  /* never strip the whole name */
+  for (p = q; *p; p++)
+    if (epggrab_name_is_word(*p))
+      return q;
+  return s;
+}
+
+/*
+ * Normalize a channel name to lower-case, space separated tokens:
+ *  - country prefix and quality tokens (HD, SD, FHD, UHD, 4K, NNfps) dropped
+ *  - leading zeros of numbers folded, "sports" folded to "sport"
+ *  - time-shift tokens (+1, +24 ...) are always kept
+ */
+static void
+epggrab_name_normalize ( const char *src, char *dst, size_t dstlen )
+{
+  char tok[EPGGRAB_NAME_MAX];
+  const char *s = epggrab_name_skip_country(src);
+  size_t tlen, dlen = 0, i;
+  int plus;
+
+  dst[0] = '\0';
+  while (*s) {
+    plus = 0;
+    if (*s == '+' && isdigit((unsigned char)s[1])) {
+      plus = 1;
+      s++;
+    } else if (!epggrab_name_is_word(*s)) {
+      s++;
+      continue;
+    }
+    tlen = 0;
+    if (plus)
+      tok[tlen++] = '+';
+    while (*s && epggrab_name_is_word(*s)) {
+      if (plus && !isdigit((unsigned char)*s))
+        break;
+      if (tlen < sizeof(tok) - 1)
+        tok[tlen++] = tolower((unsigned char)*s);
+      s++;
+    }
+    tok[tlen] = '\0';
+    if (epggrab_name_token_drop(tok, tlen)) {
+      /* "HD+" platform marker */
+      if (*s == '+' && !isdigit((unsigned char)s[1]))
+        s++;
+      continue;
+    }
+    /* fold leading zeros */
+    for (i = plus; i < tlen && isdigit((unsigned char)tok[i]); i++);
+    if (i == tlen) {
+      for (i = plus; i + 1 < tlen && tok[i] == '0'; i++);
+      if (i > (size_t)plus) {
+        memmove(tok + plus, tok + i, tlen - i + 1);
+        tlen -= i - plus;
+      }
+    }
+    if (tlen == 6 && !strcmp(tok, "sports"))
+      tok[--tlen] = '\0';
+    if (dlen + (dlen ? 1 : 0) + tlen + 1 > dstlen)
+      break;
+    if (dlen)
+      dst[dlen++] = ' ';
+    memcpy(dst + dlen, tok, tlen + 1);
+    dlen += tlen;
+  }
+}
+
+/* Split a normalized name into tokens */
+static int
+epggrab_name_tokens ( const char *s, const char **tok, size_t *len )
+{
+  const char *e;
+  int n = 0;
+
+  while (*s && n < EPGGRAB_NAME_TOKENS) {
+    e = strchr(s, ' ');
+    tok[n] = s;
+    len[n++] = e ? (size_t)(e - s) : strlen(s);
+    if (e == NULL)
+      break;
+    s = e + 1;
+  }
+  return n;
+}
+
+/* Check if 'needle' is in 'hay' at token boundaries */
+static int
+epggrab_name_token_substr ( const char *hay, const char *needle )
+{
+  size_t nlen = strlen(needle);
+  const char *p = hay;
+
+  while ((p = strstr(p, needle)) != NULL) {
+    if ((p == hay || p[-1] == ' ') && (p[nlen] == '\0' || p[nlen] == ' '))
+      return 1;
+    p++;
+  }
+  return 0;
+}
+
+/* Fuzzy score of two normalized names (0 = no match) */
+static int
+epggrab_name_fuzzy ( const char *a, const char *b )
+{
+  const char *ta[EPGGRAB_NAME_TOKENS], *tb[EPGGRAB_NAME_TOKENS];
+  size_t la[EPGGRAB_NAME_TOKENS], lb[EPGGRAB_NAME_TOKENS];
+  char used[EPGGRAB_NAME_TOKENS];
+  int na, nb, i, j, common = 0, score = 0, r;
+  size_t lena, lenb;
+
+  na = epggrab_name_tokens(a, ta, la);
+  nb = epggrab_name_tokens(b, tb, lb);
+  if (na == 0 || nb == 0)
+    return 0;
+
+  /* time-shift tokens (+1, +2 ...) must be identical */
+  for (i = 0; i < na; i++)
+    if (ta[i][0] == '+') {
+      for (j = 0; j < nb; j++)
+        if (la[i] == lb[j] && !strncmp(ta[i], tb[j], la[i]))
+          break;
+      if (j == nb)
+        return 0;
+    }
+  for (j = 0; j < nb; j++)
+    if (tb[j][0] == '+') {
+      for (i = 0; i < na; i++)
+        if (la[i] == lb[j] && !strncmp(ta[i], tb[j], la[i]))
+          break;
+      if (i == na)
+        return 0;
+    }
+
+  /* token overlap (Dice coefficient) */
+  memset(used, 0, sizeof(used));
+  for (i = 0; i < na; i++)
+    for (j = 0; j < nb; j++)
+      if (!used[j] && la[i] == lb[j] && !strncmp(ta[i], tb[j], la[i])) {
+        used[j] = 1;
+        common++;
+        break;
+      }
+  score = (EPGGRAB_SCORE_FUZZY_MAX * 2 * common) / (na + nb);
+
+  /* substring at token boundaries */
+  lena = strlen(a);
+  lenb = strlen(b);
+  if (lena >= 3 && lena <= lenb && epggrab_name_token_substr(b, a))
+    r = 50 + (30 * lena) / lenb;
+  else if (lenb >= 3 && lenb < lena && epggrab_name_token_substr(a, b))
+    r = 50 + (30 * lenb) / lena;
+  else
+    r = 0;
+  if (r > score)
+    score = r;
+
+  score = MIN(score, EPGGRAB_SCORE_FUZZY_MAX);
+  return score >= EPGGRAB_SCORE_FUZZY_MIN ? score : 0;
+}
+
+/* Score one EPG name against the channel name */
+static int
+epggrab_name_score ( int mode, const char *ecname,
+                     const char *chname, const char *chnorm )
+{
+  char ecnorm[EPGGRAB_NAME_MAX];
+
+  if (!strcasecmp(ecname, chname))
+    return EPGGRAB_SCORE_EXACT;
+  if (mode == EPGGRAB_MATCH_NAME_EXACT)
+    return 0;
+  epggrab_name_normalize(ecname, ecnorm, sizeof(ecnorm));
+  if (ecnorm[0] == '\0' || chnorm[0] == '\0')
+    return 0;
+  if (!strcmp(ecnorm, chnorm))
+    return EPGGRAB_SCORE_NORMALIZED;
+  if (mode != EPGGRAB_MATCH_NAME_FUZZY)
+    return 0;
+  return epggrab_name_fuzzy(ecnorm, chnorm);
+}
+
+/* **************************************************************************
+ * Channel matching
+ * *************************************************************************/
+
+/* Raw key tests (no enable / scope checks), returns score */
+static int
+epggrab_channel_match_key ( epggrab_channel_t *ec, channel_t *ch, int key )
+{
+  const char *chid, *name, *s;
+  char chnorm[EPGGRAB_NAME_MAX];
+  htsmsg_field_t *f;
+  int mode, score, r;
+
+  switch (key) {
+  case EPGGRAB_KEY_EPGID:
+    if (ec->id == NULL)
+      return 0;
+    chid = channel_get_epgid(ch);
+    return (chid && !strcmp(ec->id, chid)) ? EPGGRAB_SCORE_EXACT : 0;
+  case EPGGRAB_KEY_NUMBER:
+    if (ec->lcn == 0)
+      return 0;
+    return ec->lcn == channel_get_number(ch) ? EPGGRAB_SCORE_EXACT : 0;
+  case EPGGRAB_KEY_NAME:
+    name = channel_get_name(ch, NULL);
+    if (name == NULL)
+      return 0;
+    mode = ec->mod->match_name_mode;
+    if (mode != EPGGRAB_MATCH_NAME_EXACT)
+      epggrab_name_normalize(name, chnorm, sizeof(chnorm));
+    else
+      chnorm[0] = '\0';
+    score = 0;
+    if (ec->name)
+      score = epggrab_name_score(mode, ec->name, name, chnorm);
+    if (ec->names && score < EPGGRAB_SCORE_EXACT)
+      HTSMSG_FOREACH(f, ec->names)
+        if ((s = htsmsg_field_get_str(f)) != NULL) {
+          r = epggrab_name_score(mode, s, name, chnorm);
+          if (r > score)
+            score = r;
+          if (score >= EPGGRAB_SCORE_EXACT)
+            break;
+        }
+    return score;
+  }
+  return 0;
+}
+
+static inline int
+epggrab_channel_key_enabled ( epggrab_module_t *mod, int key )
+{
+  switch (key) {
+  case EPGGRAB_KEY_EPGID:  return mod->match_keys_epgid;
+  case EPGGRAB_KEY_NAME:   return mod->match_keys_name;
+  case EPGGRAB_KEY_NUMBER: return mod->match_keys_number;
+  }
+  return 0;
+}
+
+/*
+ * Evaluate the module match policy for one pass (key).
+ * When "require all" is set, the key is ignored and all enabled keys
+ * must match. Returns 0 (no match) or a score (higher is better).
+ */
+static int
+epggrab_channel_match_score ( epggrab_channel_t *ec, channel_t *ch, int key )
+{
+  epggrab_module_t *mod;
+  int i, k, r, score = 0, nkeys = 0;
+
+  if (!epggrab_channel_check(ec, ch))
+    return 0;
+  mod = ec->mod;
+  if (!mod->match_require_all) {
+    if (!epggrab_channel_key_enabled(mod, key))
+      return 0;
+    return epggrab_channel_match_key(ec, ch, key);
+  }
+  for (i = 0; i < (int)ARRAY_SIZE(epggrab_channel_match_passes); i++) {
+    k = epggrab_channel_match_passes[i];
+    if (!epggrab_channel_key_enabled(mod, k))
+      continue;
+    nkeys++;
+    if ((r = epggrab_channel_match_key(ec, ch, k)) == 0)
+      return 0;
+    /* the name score ranks the candidates */
+    if (score == 0 || k == EPGGRAB_KEY_NAME)
+      score = r;
+  }
+  return nkeys ? score : 0;
 }
 
 /* Check if channels match by epgid */
 int epggrab_channel_match_epgid ( epggrab_channel_t *ec, channel_t *ch )
 {
-  const char *chid;
-
-  if (ec->id == NULL)
+  if (!epggrab_channel_check(ec, ch) || !ec->mod->match_keys_epgid)
     return 0;
-  if (!epggrab_channel_check(ec, ch))
-    return 0;
-  chid = channel_get_epgid(ch);
-  if (chid && !strcmp(ec->id, chid))
-    return 1;
-  return 0;
+  return epggrab_channel_match_key(ec, ch, EPGGRAB_KEY_EPGID);
 }
 
-/* Check if channels match by name */
+/* Check if channels match by name (returns the match score) */
 int epggrab_channel_match_name ( epggrab_channel_t *ec, channel_t *ch )
 {
-  const char *name, *s;
-  htsmsg_field_t *f;
-
-  if (!epggrab_channel_check(ec, ch))
+  if (!epggrab_channel_check(ec, ch) || !ec->mod->match_keys_name)
     return 0;
-
-  name = channel_get_name(ch, NULL);
-  if (name == NULL)
-    return 0;
-
-  if (ec->name && !strcasecmp(ec->name, name))
-    return 1;
-
-  if (ec->names)
-    HTSMSG_FOREACH(f, ec->names)
-      if ((s = htsmsg_field_get_str(f)) != NULL)
-        if (!strcasecmp(s, name))
-          return 1;
-
-  return 0;
+  return epggrab_channel_match_key(ec, ch, EPGGRAB_KEY_NAME);
 }
 
 /* Check if channels match by number */
 int epggrab_channel_match_number ( epggrab_channel_t *ec, channel_t *ch )
 {
-  if (ec->lcn == 0)
+  if (!epggrab_channel_check(ec, ch) || !ec->mod->match_keys_number)
     return 0;
-
-  if (!epggrab_channel_check(ec, ch))
-    return 0;
-
-  if (ec->lcn && ec->lcn == channel_get_number(ch)) return 1;
-  return 0;
+  return epggrab_channel_match_key(ec, ch, EPGGRAB_KEY_NUMBER);
 }
 
 /* Delete ilm */
@@ -274,34 +639,62 @@ int epggrab_channel_set_number ( epggrab_channel_t *ec, int major, int minor )
 static int
 epggrab_channel_autolink_one( epggrab_channel_t *ec, channel_t *ch )
 {
-  if (epggrab_channel_match_epgid(ec, ch))
-    return epggrab_channel_link(ec, ch, NULL);
-  else if (epggrab_channel_match_name(ec, ch))
-    return epggrab_channel_link(ec, ch, NULL);
-  else if (epggrab_channel_match_number(ec, ch))
-    return epggrab_channel_link(ec, ch, NULL);
+  int i, n, score, min_score;
+
+  /* an additional link must be a real variant (equal normalized name) */
+  min_score = LIST_FIRST(&ec->channels) ? EPGGRAB_SCORE_NORMALIZED : 1;
+  n = ec->mod->match_require_all ? 1 : (int)ARRAY_SIZE(epggrab_channel_match_passes);
+  for (i = 0; i < n; i++) {
+    score = epggrab_channel_match_score(ec, ch, epggrab_channel_match_passes[i]);
+    if (score >= min_score)
+      return epggrab_channel_link(ec, ch, NULL);
+  }
   return 0;
 }
 
-/* Autolink EPG channel to channel */
+/* Autolink EPG channel to channel(s) */
 static int
 epggrab_channel_autolink( epggrab_channel_t *ec )
 {
-  channel_t *ch;
+  channel_t *ch, *best;
+  int i, n, key, score, best_score, min_score, save = 0;
 
-  CHANNEL_FOREACH(ch)
-    if (epggrab_channel_match_epgid(ec, ch))
-      if (epggrab_channel_link(ec, ch, NULL))
-        return 1;
-  CHANNEL_FOREACH(ch)
-    if (epggrab_channel_match_name(ec, ch))
-      if (epggrab_channel_link(ec, ch, NULL))
-        return 1;
-  CHANNEL_FOREACH(ch)
-    if (epggrab_channel_match_number(ec, ch))
-      if (epggrab_channel_link(ec, ch, NULL))
-        return 1;
+  n = ec->mod->match_require_all ? 1 : (int)ARRAY_SIZE(epggrab_channel_match_passes);
+  for (i = 0; i < n; i++) {
+    key = epggrab_channel_match_passes[i];
+    best = NULL;
+    best_score = 0;
+    CHANNEL_FOREACH(ch) {
+      score = epggrab_channel_match_score(ec, ch, key);
+      if (score > best_score) {
+        best_score = score;
+        best = ch;
+      }
+    }
+    if (best == NULL)
+      continue;
+    if (ec->only_one || !ec->mod->match_variants)
+      return epggrab_channel_link(ec, best, NULL);
+    /* link all variants (exact or equal normalized names) */
+    min_score = MIN(best_score, EPGGRAB_SCORE_NORMALIZED);
+    CHANNEL_FOREACH(ch)
+      if (epggrab_channel_match_score(ec, ch, key) >= min_score)
+        save |= epggrab_channel_link(ec, ch, NULL);
+    return save;
+  }
   return 0;
+}
+
+/* Re-run the auto-link after the module matching settings were changed */
+void
+epggrab_channel_module_rematch ( epggrab_module_t *mod )
+{
+  epggrab_channel_t *ec;
+
+  lock_assert(&global_lock);
+  RB_FOREACH(ec, &mod->channels, link)
+    if (!is_paired(ec))
+      epggrab_channel_autolink(ec);
 }
 
 /* Channel settings updated */

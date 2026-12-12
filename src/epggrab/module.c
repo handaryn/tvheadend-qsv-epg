@@ -17,6 +17,8 @@
  */
 
 #include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -84,7 +86,84 @@ epggrab_mod_class_changed(idnode_t *self)
 {
   epggrab_module_t *mod = (epggrab_module_t *)self;
   epggrab_activate_module(mod, mod->enabled);
+  if (mod->match_changed) {
+    mod->match_changed = 0;
+    epggrab_channel_module_rematch(mod);
+  }
   idnode_changed(&epggrab_conf.idnode);
+}
+
+static void
+epggrab_mod_class_match_notify(void *o, const char *lang)
+{
+  ((epggrab_module_t *)o)->match_changed = 1;
+}
+
+static const void *
+epggrab_mod_class_match_tags_get(void *o)
+{
+  epggrab_module_t *mod = (epggrab_module_t *)o;
+  return mod->match_tags ? htsmsg_copy(mod->match_tags) : htsmsg_create_list();
+}
+
+static int
+epggrab_mod_class_match_tags_set(void *o, const void *v)
+{
+  epggrab_module_t *mod = (epggrab_module_t *)o;
+  htsmsg_t *l = NULL;
+  htsmsg_field_t *f;
+  const char *s;
+
+  if (v) {
+    HTSMSG_FOREACH(f, (htsmsg_t *)v)
+      if ((s = htsmsg_field_get_str(f)) != NULL && s[0]) {
+        if (l == NULL)
+          l = htsmsg_create_list();
+        htsmsg_add_str(l, NULL, s);
+      }
+  }
+  if (l == NULL && mod->match_tags == NULL)
+    return 0;
+  if (l && mod->match_tags && !htsmsg_cmp(l, mod->match_tags)) {
+    htsmsg_destroy(l);
+    return 0;
+  }
+  htsmsg_destroy(mod->match_tags);
+  mod->match_tags = l;
+  return 1;
+}
+
+static char *
+epggrab_mod_class_match_tags_rend(void *o, const char *lang)
+{
+  epggrab_module_t *mod = (epggrab_module_t *)o;
+  htsmsg_t *l;
+  htsmsg_field_t *f;
+  channel_tag_t *ct;
+  const char *s;
+  char *r;
+
+  if (mod->match_tags == NULL)
+    return strdup("");
+  l = htsmsg_create_list();
+  HTSMSG_FOREACH(f, mod->match_tags)
+    if ((s = htsmsg_field_get_str(f)) != NULL &&
+        (ct = channel_tag_find_by_uuid(s)) != NULL)
+      htsmsg_add_str(l, NULL, ct->ct_name ?: "");
+  r = htsmsg_list_2_csv(l, ',', 1);
+  htsmsg_destroy(l);
+  return r ?: strdup("");
+}
+
+static htsmsg_t *
+epggrab_mod_class_match_name_mode_list(void *o, const char *lang)
+{
+  static const struct strtab tab[] = {
+    { N_("Exact"),      EPGGRAB_MATCH_NAME_EXACT },
+    { N_("Normalized"), EPGGRAB_MATCH_NAME_NORMALIZED },
+    { N_("Fuzzy"),      EPGGRAB_MATCH_NAME_FUZZY },
+  };
+  return strtab2htsmsg(tab, 1, lang);
 }
 
 static const void *epggrab_mod_class_type_get(void *o)
@@ -143,6 +222,14 @@ const idclass_t epggrab_mod_class = {
         .name   = N_("Grabber Settings"),
         .number = 1,
      },
+     {
+        .name   = N_("Channel Matching"),
+        .number = 3,
+     },
+     {
+        .name   = N_("Post-processing"),
+        .number = 4,
+     },
      {}
   },
   .ic_properties = (const property_t[]){
@@ -186,9 +273,135 @@ const idclass_t epggrab_mod_class = {
       .opts   = PO_EXPERT,
       .group  = 1
     },
+    {
+      .type   = PT_STR,
+      .islist = 1,
+      .id     = "match_tags",
+      .name   = N_("Match only tagged channels"),
+      .desc   = N_("If set, the automatic EPG channel matching considers "
+                   "only channels carrying at least one of the selected "
+                   "channel tags. Manual mappings are not affected."),
+      .get    = epggrab_mod_class_match_tags_get,
+      .set    = epggrab_mod_class_match_tags_set,
+      .list   = channel_tag_class_get_list,
+      .rend   = epggrab_mod_class_match_tags_rend,
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "match_keys_epgid",
+      .name   = N_("Match by EPG ID"),
+      .desc   = N_("Use the EPG ID to match the EPG data to channels."),
+      .off    = offsetof(epggrab_module_t, match_keys_epgid),
+      .def.i  = 1,
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "match_keys_number",
+      .name   = N_("Match by channel number"),
+      .desc   = N_("Use the channel number to match the EPG data to channels."),
+      .off    = offsetof(epggrab_module_t, match_keys_number),
+      .def.i  = 1,
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "match_keys_name",
+      .name   = N_("Match by channel name"),
+      .desc   = N_("Use the channel name to match the EPG data to channels."),
+      .off    = offsetof(epggrab_module_t, match_keys_name),
+      .def.i  = 1,
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "match_require_all",
+      .name   = N_("Require all match keys"),
+      .desc   = N_("A channel is matched only when all enabled keys "
+                   "(EPG ID, number, name) match. Otherwise any enabled "
+                   "key is sufficient (tried in this order)."),
+      .off    = offsetof(epggrab_module_t, match_require_all),
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
+    {
+      .type   = PT_INT,
+      .id     = "match_name_mode",
+      .name   = N_("Name match mode"),
+      .desc   = N_("Exact: case-insensitive name comparison. "
+                   "Normalized: ignore quality and country decorations "
+                   "(HD, SD, FHD, UHD, 4K, 50FPS, \"UK:\" ...), leading "
+                   "zeros and sport/sports; time-shift markers like +1 "
+                   "are never ignored. "
+                   "Fuzzy: normalized names scored by common words."),
+      .off    = offsetof(epggrab_module_t, match_name_mode),
+      .list   = epggrab_mod_class_match_name_mode_list,
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "match_variants",
+      .name   = N_("Map to all channel variants"),
+      .desc   = N_("Allow one EPG channel to be mapped automatically to "
+                   "multiple channels sharing the same (normalized) name, "
+                   "e.g. HD, HD 50FPS and UHD versions."),
+      .off    = offsetof(epggrab_module_t, match_variants),
+      .def.i  = 1,
+      .notify = epggrab_mod_class_match_notify,
+      .opts   = PO_ADVANCED,
+      .group  = 3
+    },
     {}
   }
 };
+
+#define EPGGRAB_MOD_POSTPROC_PROPERTIES \
+    { \
+      .type   = PT_STR, \
+      .id     = "postproc_cmd", \
+      .name   = N_("Post-processing command"), \
+      .desc   = N_("Command used to filter the grabbed XMLTV data. " \
+                   "The data are passed on standard input and the " \
+                   "modified UTF-8 XMLTV document must be written to " \
+                   "standard output. If empty, the global command " \
+                   "from the EPG grabber configuration is used."), \
+      .off    = offsetof(epggrab_module_t, postproc_cmd), \
+      .opts   = PO_EXPERT, \
+      .group  = 4 \
+    }, \
+    { \
+      .type   = PT_INT, \
+      .id     = "postproc_timeout", \
+      .name   = N_("Post-processing timeout (seconds)"), \
+      .desc   = N_("Maximum time the post-processing command may run."), \
+      .off    = offsetof(epggrab_module_t, postproc_timeout), \
+      .def.i  = 60, \
+      .opts   = PO_EXPERT, \
+      .group  = 4 \
+    }, \
+    { \
+      .type   = PT_BOOL, \
+      .id     = "postproc_abort_on_fail", \
+      .name   = N_("Drop data on post-processing failure"), \
+      .desc   = N_("If the post-processing command fails or times out, " \
+                   "drop the grabbed data. Otherwise the original " \
+                   "(unmodified) data are used."), \
+      .off    = offsetof(epggrab_module_t, postproc_abort_on_fail), \
+      .opts   = PO_EXPERT, \
+      .group  = 4 \
+    }
 
 const idclass_t epggrab_mod_int_class = {
   .ic_super      = &epggrab_mod_class,
@@ -213,6 +426,7 @@ const idclass_t epggrab_mod_int_class = {
       .opts   = PO_ADVANCED,
       .group  = 1
     },
+    EPGGRAB_MOD_POSTPROC_PROPERTIES,
     {}
   }
 };
@@ -231,6 +445,7 @@ const idclass_t epggrab_mod_ext_class = {
       .opts   = PO_RDONLY | PO_NOSAVE,
       .group  = 1
     },
+    EPGGRAB_MOD_POSTPROC_PROPERTIES,
     {}
   }
 };
@@ -256,6 +471,10 @@ const idclass_t epggrab_mod_ota_scraper_class = {
     {
       .name      = N_("Scrape behaviour"),
       .number    = 2,
+    },
+    {
+      .name      = N_("Channel Matching"),
+      .number    = 3,
     },
     {}
   },
@@ -356,6 +575,11 @@ epggrab_module_t *epggrab_module_create
   skel->saveid   = strdup(saveid ?: id);
   skel->name     = strdup(name);
   skel->priority = priority;
+  skel->match_keys_epgid  = 1;
+  skel->match_keys_number = 1;
+  skel->match_keys_name   = 1;
+  skel->match_variants    = 1;
+  skel->postproc_timeout  = 60;
   RB_INIT(&skel->channels);
   TAILQ_INIT(&skel->data_queue);
 
@@ -545,6 +769,213 @@ error:
 
 
 
+/*
+ * XMLTV post-processing
+ *
+ * Run the configured command as a filter: the grabbed data are written
+ * to its standard input and the modified document is read back from its
+ * standard output. The ownership of 'data' is always taken over.
+ *
+ * Returns the buffer to parse (the filtered one, or the original one when
+ * no command is configured or the command failed without abort) or NULL
+ * when the data should be dropped.
+ *
+ * Note: called from the grabber threads without global_lock held.
+ */
+static char *
+epggrab_module_postproc ( epggrab_module_t *mod, char *data )
+{
+  char *cmd = NULL, **argv = NULL, *outbuf = NULL, *n;
+  char *envp[2], envbuf[128], errtxt[128];
+  const char *reason = NULL;
+  size_t inlen, inoff = 0, outlen = 0, outsize = 0;
+  int timeout = 0, abort_on_fail = 0, wd = -1, rd = -1, res, nfds, i;
+  th_pipe_t outpipe = { .rd = -1, .wr = -1 };
+  struct pollfd pfd[2];
+  pid_t pid = -1;
+  int64_t deadline;
+  ssize_t len;
+
+  /* Snapshot the configuration (can be modified from the UI) */
+  tvh_mutex_lock(&global_lock);
+  if (mod->postproc_cmd && mod->postproc_cmd[0]) {
+    cmd = strdup(mod->postproc_cmd);
+    timeout = mod->postproc_timeout;
+    abort_on_fail = mod->postproc_abort_on_fail;
+  } else if (epggrab_conf.postproc_cmd && epggrab_conf.postproc_cmd[0]) {
+    cmd = strdup(epggrab_conf.postproc_cmd);
+    timeout = epggrab_conf.postproc_timeout;
+    abort_on_fail = epggrab_conf.postproc_abort_on_fail;
+  }
+  tvh_mutex_unlock(&global_lock);
+
+  if (cmd == NULL)
+    return data;
+  timeout = MINMAX(timeout, 1, 24 * 3600);
+  inlen = strlen(data);
+  errtxt[0] = '\0';
+
+  tvhinfo(mod->subsys, "%s: post-processing %zu bytes using '%s'",
+          mod->id, inlen, cmd);
+
+  if (spawn_parse_args(&argv, 64, cmd, NULL)) {
+    reason = "unable to parse arguments";
+    goto fail;
+  }
+  if (tvh_pipe(0, &outpipe)) {
+    reason = "unable to create pipe";
+    goto fail;
+  }
+  snprintf(envbuf, sizeof(envbuf), "TVH_EPGGRAB_MODULE=%s", mod->id);
+  envp[0] = envbuf;
+  envp[1] = NULL;
+  if (spawn_with_passthrough(argv[0], argv, envp, outpipe.wr, &wd, &pid, 1)) {
+    reason = "unable to execute command";
+    goto fail;
+  }
+  close(outpipe.wr);
+  outpipe.wr = -1;
+  rd = outpipe.rd;
+  outpipe.rd = -1;
+  fcntl(rd, F_SETFL, fcntl(rd, F_GETFL) | O_NONBLOCK);
+  fcntl(wd, F_SETFL, fcntl(wd, F_GETFL) | O_NONBLOCK);
+  if (inlen == 0) {
+    close(wd);
+    wd = -1;
+  }
+
+  /* Feed stdin / collect stdout */
+  deadline = mclk() + sec2mono(timeout);
+  while (rd >= 0) {
+    if (!atomic_get(&epggrab_running)) {
+      reason = "cancelled";
+      goto fail;
+    }
+    if (mclk() >= deadline) {
+      reason = "timeout";
+      goto fail;
+    }
+    nfds = 0;
+    pfd[nfds].fd = rd;
+    pfd[nfds].events = POLLIN;
+    pfd[nfds++].revents = 0;
+    if (wd >= 0) {
+      pfd[nfds].fd = wd;
+      pfd[nfds].events = POLLOUT;
+      pfd[nfds++].revents = 0;
+    }
+    res = poll(pfd, nfds, 500);
+    if (res < 0) {
+      if (ERRNO_AGAIN(errno))
+        continue;
+      reason = "poll failed";
+      goto fail;
+    }
+    if (res == 0)
+      continue;
+    if (nfds > 1 && pfd[1].revents) {
+      if (pfd[1].revents & POLLOUT) {
+        len = write(wd, data + inoff, MIN(inlen - inoff, 65536));
+        if (len > 0)
+          inoff += len;
+        else if (len < 0 && !ERRNO_AGAIN(errno))
+          inoff = inlen; /* stdin closed by the command (EPIPE) */
+      } else {
+        inoff = inlen;   /* POLLERR / POLLHUP */
+      }
+      if (inoff >= inlen) {
+        close(wd);
+        wd = -1;
+      }
+    }
+    if (pfd[0].revents) {
+      if (outsize - outlen < 65536 + 1) {
+        outsize = outsize ? outsize * 2 : inlen + 65536 + 1;
+        if ((n = realloc(outbuf, outsize)) == NULL) {
+          reason = "out of memory";
+          goto fail;
+        }
+        outbuf = n;
+      }
+      len = read(rd, outbuf + outlen, outsize - outlen - 1);
+      if (len > 0) {
+        outlen += len;
+      } else if (len == 0) {
+        close(rd);
+        rd = -1;
+      } else if (!ERRNO_AGAIN(errno)) {
+        reason = "read failed";
+        goto fail;
+      }
+    }
+  }
+  if (wd >= 0) {
+    close(wd);
+    wd = -1;
+  }
+
+  /* Exit status */
+  while ((res = spawn_reap(pid, errtxt, sizeof(errtxt))) == -EAGAIN) {
+    if (mclk() >= deadline) {
+      reason = "timeout";
+      goto fail;
+    }
+    tvh_safe_usleep(20000);
+  }
+  pid = -1;
+  if (res == -ECHILD)
+    res = 0; /* reaped elsewhere, status unknown */
+  if (res) {
+    reason = errtxt[0] ? errtxt : "command failed";
+    goto fail;
+  }
+  if (outlen == 0) {
+    reason = "no output";
+    goto fail;
+  }
+  outbuf[outlen] = '\0';
+  utf8_validate_inplace(outbuf);
+
+  tvhinfo(mod->subsys, "%s: post-processing done (%zu -> %zu bytes)",
+          mod->id, inlen, outlen);
+  spawn_free_args(argv);
+  free(cmd);
+  free(data);
+  return outbuf;
+
+fail:
+  if (pid > 0) {
+    spawn_kill(pid, SIGKILL, 1);
+    for (i = 0; i < 100; i++) {
+      if (spawn_reap(pid, NULL, 0) != -EAGAIN)
+        break;
+      tvh_safe_usleep(20000);
+    }
+  }
+  if (wd >= 0)
+    close(wd);
+  if (rd >= 0)
+    close(rd);
+  if (outpipe.rd >= 0)
+    close(outpipe.rd);
+  if (outpipe.wr >= 0)
+    close(outpipe.wr);
+  if (argv)
+    spawn_free_args(argv);
+  free(outbuf);
+  if (abort_on_fail) {
+    tvherror(mod->subsys, "%s: post-processing '%s' failed (%s), "
+                          "dropping data", mod->id, cmd, reason);
+    free(cmd);
+    free(data);
+    return NULL;
+  }
+  tvhwarn(mod->subsys, "%s: post-processing '%s' failed (%s), "
+                       "using original data", mod->id, cmd, reason);
+  free(cmd);
+  return data;
+}
+
 htsmsg_t *epggrab_module_trans_xml ( void *m,  char *c )
 {
   htsmsg_t *ret;
@@ -552,6 +983,10 @@ htsmsg_t *epggrab_module_trans_xml ( void *m,  char *c )
   epggrab_module_t *mod = m;
 
   if (!c) return NULL;
+
+  /* Optional XMLTV post-processing filter */
+  if ((c = epggrab_module_postproc(mod, c)) == NULL)
+    return NULL;
 
   /* Extract */
   ret = htsmsg_xml_deserialize(c, errbuf, sizeof(errbuf));

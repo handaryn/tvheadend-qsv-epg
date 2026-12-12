@@ -150,6 +150,15 @@ struct epggrab_queued_data
 };
 
 /*
+ * Channel name matching modes (epggrab_module_t::match_name_mode)
+ */
+enum {
+  EPGGRAB_MATCH_NAME_EXACT      = 0, ///< Case-insensitive exact name
+  EPGGRAB_MATCH_NAME_NORMALIZED = 1, ///< Strip quality/country decorations
+  EPGGRAB_MATCH_NAME_FUZZY      = 2, ///< Normalized substring/token score
+};
+
+/*
  * Grabber base class
  */
 struct epggrab_module
@@ -171,6 +180,21 @@ struct epggrab_module
   int                          active;    ///< Whether the module is active
   int                          priority;  ///< Priority of the module
   epggrab_channel_tree_t       channels;  ///< Channel list
+
+  /* Automatic EPG channel -> channel matching */
+  htsmsg_t                    *match_tags;        ///< Channel tag UUIDs (scope)
+  int                          match_keys_epgid;  ///< Match by EPG ID
+  int                          match_keys_number; ///< Match by channel number
+  int                          match_keys_name;   ///< Match by channel name
+  int                          match_require_all; ///< All enabled keys must match
+  int                          match_name_mode;   ///< EPGGRAB_MATCH_NAME_*
+  int                          match_variants;    ///< Map to all name variants
+  int                          match_changed;     ///< Rematch on next save
+
+  /* XMLTV post-processing (internal/external grabbers) */
+  char                        *postproc_cmd;      ///< Filter command
+  int                          postproc_timeout;  ///< Seconds
+  int                          postproc_abort_on_fail; ///< Drop data on failure
 
   TAILQ_HEAD(, epggrab_queued_data) data_queue;
 
@@ -324,6 +348,9 @@ typedef struct epggrab_conf {
   uint32_t              ota_timeout;
   uint32_t              ota_initial;
   uint32_t              int_initial;
+  char                 *postproc_cmd;
+  uint32_t              postproc_timeout;
+  uint32_t              postproc_abort_on_fail;
 } epggrab_conf_t;
 
 /*
