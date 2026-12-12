@@ -48,8 +48,16 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
     char upload[48];
     char hw_denoise[64];
     char hw_sharpness[64];
+    char sw_format[48];
+#if ENABLE_HWACCELS
+    // pix_fmt the graph must output (differs from the encoder pix_fmt when
+    // the encoder uploads frames itself, e.g. QSV)
+    enum AVPixelFormat out_pix_fmt = hwaccels_encode_get_filter_pix_fmt(self->oavctx);
+#else
+    enum AVPixelFormat out_pix_fmt = self->oavctx->pix_fmt;
+#endif
     int ihw = _video_filters_hw_pix_fmt(self->iavctx->pix_fmt);
-    int ohw = _video_filters_hw_pix_fmt(self->oavctx->pix_fmt);
+    int ohw = _video_filters_hw_pix_fmt(out_pix_fmt);
     int filter_scale = (self->iavctx->height != self->oavctx->height);
     int filter_deint = 0, filter_download = 0, filter_upload = 0;
 #if ENABLE_HWACCELS
@@ -168,7 +176,16 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
         return -1;
     }
 
-    if (!(*filters = str_join(",", hw_deint, hw_scale, hw_denoise, hw_sharpness, download, deint, scale, upload, NULL))) {
+    // explicit software conversion (e.g. yuv420p -> nv12) when the encoder
+    // pix_fmt is a hw format that is uploaded outside of the filter graph
+    memset(sw_format, 0, sizeof(sw_format));
+    if (!ohw && out_pix_fmt != self->oavctx->pix_fmt &&
+        str_snprintf(sw_format, sizeof(sw_format), "format=pix_fmts=%s",
+                     av_get_pix_fmt_name(out_pix_fmt))) {
+        return -1;
+    }
+
+    if (!(*filters = str_join(",", hw_deint, hw_scale, hw_denoise, hw_sharpness, download, deint, scale, upload, sw_format, NULL))) {
         return -1;
     }
 
@@ -224,6 +241,11 @@ tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
     }
 
 #if ENABLE_HWACCELS
+    // hw encoders with a self-managed frame pool (QSV) size it from this
+    if (tvh_context_get_int_opt(opts, "tvh_hw_extra_frames",
+                                &self->oavctx->extra_hw_frames)) {
+        return -1;
+    }
     self->oavctx->coded_width = self->oavctx->width;
     self->oavctx->coded_height = self->oavctx->height;
     if (hwaccels_encode_setup_context(self->oavctx, self->profile->low_power)) {
@@ -254,6 +276,11 @@ tvh_video_context_open_filters(TVHContext *self, AVDictionary **opts)
 {
     char source_args[128];
     char *filters = NULL;
+#if ENABLE_HWACCELS
+    enum AVPixelFormat sink_pix_fmt = hwaccels_encode_get_filter_pix_fmt(self->oavctx);
+#else
+    enum AVPixelFormat sink_pix_fmt = self->oavctx->pix_fmt;
+#endif
 
     // source args
     memset(source_args, 0, sizeof(source_args));
@@ -278,8 +305,8 @@ tvh_video_context_open_filters(TVHContext *self, AVDictionary **opts)
         "buffer", source_args,              // source
         strlen(filters) ? filters : "null", // filters
         "buffersink",                       // sink
-        "pix_fmts", &self->oavctx->pix_fmt, // sink option: pix_fmt
-        sizeof(self->oavctx->pix_fmt),
+        "pix_fmts", &sink_pix_fmt,          // sink option: pix_fmt
+        sizeof(sink_pix_fmt),
         NULL);                              // _IMPORTANT!_
     str_clear(filters);
     return ret;
@@ -331,6 +358,15 @@ tvh_video_context_encode(TVHContext *self, AVFrame *avframe)
     }
     else {
         self->oavctx->field_order = AV_FIELD_PROGRESSIVE;
+    }
+#endif
+#if ENABLE_HWACCELS
+    // software frame -> encoder hw frame pool (no-op unless needed)
+    int ret = hwaccels_encode_upload_frame(self->oavctx, avframe);
+    if (ret) {
+        tvh_context_log(self, LOG_ERR, "hw frame upload failed: %s",
+                        av_err2str(ret));
+        return ret;
     }
 #endif
     return 0;

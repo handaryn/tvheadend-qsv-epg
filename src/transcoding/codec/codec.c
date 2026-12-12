@@ -74,6 +74,12 @@ extern TVHCodec tvh_codec_nvenc_h264;
 extern TVHCodec tvh_codec_nvenc_hevc;
 #endif
 
+#if ENABLE_QSV
+extern TVHCodec tvh_codec_qsv_h264;
+extern TVHCodec tvh_codec_qsv_hevc;
+extern TVHCodec tvh_codec_qsv_av1;
+#endif
+
 #if ENABLE_OMX
 extern TVHCodec tvh_codec_omx_h264;
 #endif
@@ -323,6 +329,13 @@ tvh_codecs_register()
 #if ENABLE_NVENC
     tvh_codec_register(&tvh_codec_nvenc_h264);
     tvh_codec_register(&tvh_codec_nvenc_hevc);
+#endif
+
+#if ENABLE_QSV
+    // encoders missing from the linked FFmpeg are registered as disabled
+    tvh_codec_register(&tvh_codec_qsv_h264);
+    tvh_codec_register(&tvh_codec_qsv_hevc);
+    tvh_codec_register(&tvh_codec_qsv_av1);
 #endif
 
 #if ENABLE_OMX

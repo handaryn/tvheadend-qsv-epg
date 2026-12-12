@@ -539,6 +539,9 @@ endif
 ifeq ($(CONFIG_NVENC),yes)
 LIBS-CODECS += nvenc
 endif
+ifeq ($(CONFIG_QSV),yes)
+LIBS-CODECS += qsv
+endif
 ifeq ($(CONFIG_OMX),yes)
 LIBS-CODECS += omx
 endif
@@ -549,6 +552,9 @@ ifeq ($(CONFIG_HWACCELS),yes)
 SRCS-HWACCELS += src/transcoding/transcode/hwaccels/hwaccels.c
 ifeq ($(CONFIG_VAAPI),yes)
 SRCS-HWACCELS += src/transcoding/transcode/hwaccels/vaapi.c
+endif
+ifeq ($(CONFIG_QSV),yes)
+SRCS-HWACCELS += src/transcoding/transcode/hwaccels/qsv.c
 endif
 endif
 

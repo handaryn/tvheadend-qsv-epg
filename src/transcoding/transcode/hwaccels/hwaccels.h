@@ -55,6 +55,15 @@ hwaccels_get_sharpness_filter(AVCodecContext *avctx, int value, char *filter, si
 int
 hwaccels_encode_setup_context(AVCodecContext *avctx, int low_power);
 
+/* upload a software frame to the encoder's hw frame pool when the encoder
+ * does not get hw frames from the filter graph (QSV); no-op otherwise */
+int
+hwaccels_encode_upload_frame(AVCodecContext *avctx, AVFrame *avframe);
+
+/* pix_fmt the filter graph must output for this encoder */
+enum AVPixelFormat
+hwaccels_encode_get_filter_pix_fmt(AVCodecContext *avctx);
+
 void
 hwaccels_encode_close_context(AVCodecContext *avctx);
 

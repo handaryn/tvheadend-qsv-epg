@@ -23,6 +23,9 @@
 #if ENABLE_VAAPI
 #include "vaapi.h"
 #endif
+#if ENABLE_QSV
+#include "qsv.h"
+#endif
 
 #include <libavutil/pixdesc.h>
 
@@ -221,10 +224,45 @@ hwaccels_encode_setup_context(AVCodecContext *avctx, int low_power)
         case AV_PIX_FMT_VAAPI:
             return vaapi_encode_setup_context(avctx, low_power);
 #endif
+#if ENABLE_QSV
+        case AV_PIX_FMT_QSV:
+            return qsv_encode_setup_context(avctx);
+#endif
         default:
             break;
     }
     return 0;
+}
+
+
+int
+hwaccels_encode_upload_frame(AVCodecContext *avctx, AVFrame *avframe)
+{
+    switch (avctx->pix_fmt) {
+#if ENABLE_QSV
+        case AV_PIX_FMT_QSV:
+            return qsv_encode_upload_frame(avctx, avframe);
+#endif
+        default:
+            break;
+    }
+    return 0;
+}
+
+
+enum AVPixelFormat
+hwaccels_encode_get_filter_pix_fmt(AVCodecContext *avctx)
+{
+    switch (avctx->pix_fmt) {
+#if ENABLE_QSV
+        case AV_PIX_FMT_QSV:
+            // uploaded explicitly after the filter graph
+            return avctx->sw_pix_fmt;
+#endif
+        default:
+            break;
+    }
+    return avctx->pix_fmt;
 }
 
 
@@ -235,6 +273,11 @@ hwaccels_encode_close_context(AVCodecContext *avctx)
 #if ENABLE_VAAPI
         case AV_PIX_FMT_VAAPI:
             vaapi_encode_close_context(avctx);
+            break;
+#endif
+#if ENABLE_QSV
+        case AV_PIX_FMT_QSV:
+            qsv_encode_close_context(avctx);
             break;
 #endif
         default:
@@ -248,6 +291,9 @@ hwaccels_encode_close_context(AVCodecContext *avctx)
 void
 hwaccels_init(void)
 {
+#if ENABLE_QSV
+    qsv_init();
+#endif
 }
 
 
@@ -256,5 +302,8 @@ hwaccels_done(void)
 {
 #if ENABLE_VAAPI
     vaapi_done();
+#endif
+#if ENABLE_QSV
+    qsv_done();
 #endif
 }

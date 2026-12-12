@@ -55,6 +55,7 @@ OPTIONS=(
   "libopus_static:yes"
   "nvenc:no"
   "vaapi:auto"
+  "qsv:auto"
   "mmal:no"
   "omx:no"
   "inotify:auto"
@@ -720,6 +721,43 @@ if enabled_or_auto vaapi; then
     elif enabled vaapi; then
       die "vaapi (Video Acceleration (VA) API for Linux) not found"
     fi
+  fi
+fi
+
+#
+# qsv (Intel Quick Sync Video through FFmpeg + oneVPL / libvpl)
+#
+if enabled_or_auto qsv; then
+  if enabled libav; then
+    if enabled ffmpeg_static; then
+      # static ffmpeg is built here with --enable-libvpl; on Linux the
+      # QSV device is created on top of a VAAPI child device
+      if enabled vaapi && check_pkg vpl ">=2.6"; then
+        enable qsv
+        enable hwaccels
+      elif enabled qsv; then
+        die "qsv requires vaapi and libvpl (oneVPL) development files"
+      fi
+    else
+      # shared ffmpeg: needs the QSV hwcontext API;
+      # missing h264/hevc/av1_qsv encoders are disabled at runtime
+      if check_cc_snippet libavutil_qsv '
+#include <libavutil/hwcontext.h>
+static int test(void)
+{
+  enum AVHWDeviceType t = AV_HWDEVICE_TYPE_QSV;
+  enum AVPixelFormat f = AV_PIX_FMT_QSV;
+  return (t == AV_HWDEVICE_TYPE_NONE) || (f == AV_PIX_FMT_NONE);
+}
+#define TEST test' "$(${PKG_CONFIG} --cflags libavutil 2>/dev/null)"; then
+        enable qsv
+        enable hwaccels
+      elif enabled qsv; then
+        die "qsv: FFmpeg QSV hwcontext (AV_HWDEVICE_TYPE_QSV) not found"
+      fi
+    fi
+  elif enabled qsv; then
+    die "qsv requires libav (ffmpeg)"
   fi
 fi
 

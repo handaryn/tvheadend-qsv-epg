@@ -617,6 +617,18 @@ endif
 
 
 # ##############################################################################
+# QSV (Intel Quick Sync Video via oneVPL / libvpl; needs VAAPI on Linux)
+#
+
+ifeq (yes,$(CONFIG_QSV))
+
+EXTLIBS  += libvpl
+ENCODERS += h264_qsv hevc_qsv av1_qsv
+
+endif
+
+
+# ##############################################################################
 # MMAL
 #
 
