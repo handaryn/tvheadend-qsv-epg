@@ -39,6 +39,16 @@ void      epggrab_module_ch_mod  ( void *m, struct channel *ch );
 void      epggrab_module_ch_save ( void *m, epggrab_channel_t *ec );
 
 void      epggrab_module_parse ( void *m, htsmsg_t *data );
+void      epggrab_module_parse_stats
+  ( void *m, htsmsg_t *data, epggrab_stats_t *stats );
+
+void      epggrab_module_destroy ( epggrab_module_t *mod, int delconf );
+
+/* Shared property callbacks (epggrab_mod_class) */
+const void *epggrab_mod_class_match_tags_get ( void *o );
+int       epggrab_mod_class_match_tags_set ( void *o, const void *v );
+char     *epggrab_mod_class_match_tags_rend ( void *o, const char *lang );
+htsmsg_t *epggrab_mod_class_match_name_mode_list ( void *o, const char *lang );
 
 void      epggrab_module_channels_load ( const char *modid );
 
@@ -228,6 +238,18 @@ const char *opentv_check_module_id ( const char *id );
 void xmltv_init  ( void );
 void xmltv_done  ( void );
 void xmltv_load  ( void );
+
+int  xmltv_parse ( void *mod, htsmsg_t *data, epggrab_stats_t *stats );
+htsmsg_t *xmltv_dn_chnum_list ( void *o, const char *lang );
+
+/* XMLTV sources (url / file / pipe) */
+void xmltv_source_init ( void );
+void xmltv_source_done ( void );
+void xmltv_source_load ( void );
+
+/* JSON ingest API */
+void json_init ( void );
+void json_done ( void );
 
 /* PSIP module */
 void psip_init  ( void );

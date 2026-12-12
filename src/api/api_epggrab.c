@@ -20,6 +20,7 @@
 #include "tvheadend.h"
 #include "access.h"
 #include "api.h"
+#include "htsmsg_json.h"
 #include "epggrab.h"
 
 static void
@@ -83,6 +84,86 @@ api_epggrab_rerun_internal
   return 0;
 }
 
+/*
+ * XMLTV sources
+ */
+static void
+api_epggrab_source_grid
+  ( access_t *perm, idnode_set_t *ins, api_idnode_grid_conf_t *conf, htsmsg_t *args )
+{
+  epggrab_xmltv_source_grid(ins, &conf->filter, perm->aa_lang_ui);
+}
+
+static int
+api_epggrab_source_create
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *conf;
+  idnode_t *in;
+
+  if (!(conf = htsmsg_get_map(args, "conf")))
+    return EINVAL;
+
+  tvh_mutex_lock(&global_lock);
+  in = epggrab_xmltv_source_create(conf);
+  if (in)
+    api_idnode_create(resp, in);
+  tvh_mutex_unlock(&global_lock);
+
+  return in ? 0 : EINVAL;
+}
+
+static int
+api_epggrab_source_run
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *uuids;
+  const char *uuid;
+  int r = 0;
+
+  if (!(f = htsmsg_field_find(args, "uuid")))
+    return EINVAL;
+  if ((uuids = htsmsg_field_get_list(f))) {
+    HTSMSG_FOREACH(f, uuids) {
+      if (!(uuid = htsmsg_field_get_str(f))) continue;
+      tvh_mutex_lock(&global_lock);
+      epggrab_xmltv_source_run(uuid);
+      tvh_mutex_unlock(&global_lock);
+    }
+  } else if ((uuid = htsmsg_field_get_str(f))) {
+    tvh_mutex_lock(&global_lock);
+    r = epggrab_xmltv_source_run(uuid);
+    tvh_mutex_unlock(&global_lock);
+  } else {
+    return EINVAL;
+  }
+  return r;
+}
+
+/*
+ * JSON EPG ingest
+ *
+ * The payload is passed in the 'data' argument (form field or the raw
+ * request body with Content-Type: application/json).
+ */
+static int
+api_epggrab_json_ingest
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *payload;
+  const char *s;
+  int r;
+
+  if ((s = htsmsg_get_str(args, "data")) == NULL)
+    return EINVAL;
+  if ((payload = htsmsg_json_deserialize(s)) == NULL)
+    return EINVAL;
+  r = epggrab_json_ingest(payload, resp);
+  htsmsg_destroy(payload);
+  return r;
+}
+
 void api_epggrab_init ( void )
 {
   static api_hook_t ah[] = {
@@ -95,6 +176,13 @@ void api_epggrab_init ( void )
     { "epggrab/config/save",  ACCESS_ADMIN, api_idnode_save_simple, &epggrab_conf.idnode },
     { "epggrab/ota/trigger",  ACCESS_ADMIN, api_epggrab_ota_trigger, NULL },
     { "epggrab/internal/rerun",  ACCESS_ADMIN, api_epggrab_rerun_internal, NULL },
+
+    { "epggrab/source/class", ACCESS_ADMIN, api_idnode_class, (void*)&epggrab_xmltv_source_class },
+    { "epggrab/source/grid",  ACCESS_ADMIN, api_idnode_grid, api_epggrab_source_grid },
+    { "epggrab/source/create", ACCESS_ADMIN, api_epggrab_source_create, NULL },
+    { "epggrab/source/run",   ACCESS_ADMIN, api_epggrab_source_run, NULL },
+
+    { "epggrab/json/ingest",  ACCESS_ADMIN, api_epggrab_json_ingest, NULL },
     { NULL },
   };
 

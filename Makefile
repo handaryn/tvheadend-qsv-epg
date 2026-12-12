@@ -340,7 +340,9 @@ SRCS-2 += \
 SRCS-2 += \
 	src/epggrab/module.c \
 	src/epggrab/channel.c \
-	src/epggrab/module/xmltv.c
+	src/epggrab/module/xmltv.c \
+	src/epggrab/module/xmltv_source.c \
+	src/epggrab/module/json.c
 
 SRCS-2 += \
 	src/plumbing/tsfix.c \

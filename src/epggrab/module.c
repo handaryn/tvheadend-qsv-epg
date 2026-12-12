@@ -99,14 +99,14 @@ epggrab_mod_class_match_notify(void *o, const char *lang)
   ((epggrab_module_t *)o)->match_changed = 1;
 }
 
-static const void *
+const void *
 epggrab_mod_class_match_tags_get(void *o)
 {
   epggrab_module_t *mod = (epggrab_module_t *)o;
   return mod->match_tags ? htsmsg_copy(mod->match_tags) : htsmsg_create_list();
 }
 
-static int
+int
 epggrab_mod_class_match_tags_set(void *o, const void *v)
 {
   epggrab_module_t *mod = (epggrab_module_t *)o;
@@ -133,7 +133,7 @@ epggrab_mod_class_match_tags_set(void *o, const void *v)
   return 1;
 }
 
-static char *
+char *
 epggrab_mod_class_match_tags_rend(void *o, const char *lang)
 {
   epggrab_module_t *mod = (epggrab_module_t *)o;
@@ -155,7 +155,7 @@ epggrab_mod_class_match_tags_rend(void *o, const char *lang)
   return r ?: strdup("");
 }
 
-static htsmsg_t *
+htsmsg_t *
 epggrab_mod_class_match_name_mode_list(void *o, const char *lang)
 {
   static const struct strtab tab[] = {
@@ -598,6 +598,12 @@ epggrab_module_t *epggrab_module_create
  */
 void epggrab_module_parse( void *m, htsmsg_t *data )
 {
+  epggrab_module_parse_stats(m, data, NULL);
+}
+
+void epggrab_module_parse_stats
+  ( void *m, htsmsg_t *data, epggrab_stats_t *out )
+{
   int64_t tm1, tm2;
   int save = 0;
   epggrab_stats_t stats;
@@ -627,6 +633,8 @@ void epggrab_module_parse( void *m, htsmsg_t *data )
   tvhinfo(mod->subsys, "%s:  broadcasts tot=%5d new=%5d mod=%5d",
           mod->id, stats.broadcasts.total, stats.broadcasts.created,
           stats.broadcasts.modified);
+  if (out)
+    *out = stats;
 
   /* Now we've parsed, do we need to save? */
   if (save && epggrab_conf.epgdb_saveafterimport) {
@@ -646,6 +654,39 @@ void epggrab_module_parse( void *m, htsmsg_t *data )
                    60 * 2);
     tvh_mutex_unlock(&global_lock);
   }
+}
+
+/*
+ * Destroy a module created at runtime (global_lock must be held)
+ *
+ * The EPG broadcasts originating from this module are detached (their
+ * grabber reference is cleared), so they can be overridden by any other
+ * grabber later.
+ */
+void epggrab_module_destroy ( epggrab_module_t *mod, int delconf )
+{
+  channel_t *ch;
+  epg_broadcast_t *ebc;
+
+  lock_assert(&global_lock);
+
+  CHANNEL_FOREACH(ch)
+    RB_FOREACH(ebc, &ch->ch_epg_schedule, sched_link)
+      if (ebc->grabber == mod)
+        ebc->grabber = NULL;
+
+  idnode_unlink(&mod->idnode);
+  LIST_REMOVE(mod, link);
+  if (mod->done)
+    mod->done(mod);
+  epggrab_channel_flush(mod, delconf);
+  tvhinfo(LS_EPGGRAB, "module %s destroyed", mod->id);
+  free((void *)mod->id);
+  free((void *)mod->saveid);
+  free((void *)mod->name);
+  htsmsg_destroy(mod->match_tags);
+  free(mod->postproc_cmd);
+  free(mod);
 }
 
 /* **************************************************************************

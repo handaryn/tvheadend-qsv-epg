@@ -32,6 +32,7 @@ webui_api_handler
   int r;
   http_arg_t *ha;
   htsmsg_t *args, *resp = NULL;
+  const char *ct;
 
   /* Build arguments */
   args = htsmsg_create_map();
@@ -42,6 +43,13 @@ webui_api_handler
     }
     htsmsg_add_str(args, ha->key, ha->val);
   }
+
+  /* Raw JSON request body is passed as the 'data' argument */
+  if (hc->hc_post_data && hc->hc_post_len > 0 &&
+      htsmsg_field_find(args, "data") == NULL &&
+      (ct = http_arg_get(&hc->hc_args, "Content-Type")) != NULL &&
+      strncasecmp(ct, "application/json", 16) == 0)
+    htsmsg_add_str(args, "data", hc->hc_post_data);
       
   /* Call */
   r = api_exec(hc->hc_access, remain, args, &resp);

@@ -137,13 +137,21 @@ static void *_epggrab_internal_thread( void *aux )
     tvh_mutex_unlock(&epggrab_mutex);
 
     /* Run grabber(s) */
-    /* Note: this loop is not protected, assuming static boot allocation */
-    LIST_FOREACH(mod, &epggrab_modules, link) {
-      if (!atomic_get(&epggrab_running))
-        break;
-      if (mod->type == EPGGRAB_INT)
-         _epggrab_module_grab((epggrab_module_int_t *)mod);
+    /* Note: the list walk is protected by global_lock; only the static
+     *       (boot allocated) modules are used outside the lock, the dynamic
+     *       ones (XMLTV sources) have their own scheduler and can be
+     *       destroyed at any time */
+    tvh_mutex_lock(&global_lock);
+    mod = LIST_FIRST(&epggrab_modules);
+    while (mod && atomic_get(&epggrab_running)) {
+      if (mod->type == EPGGRAB_INT && !mod->dynamic) {
+        tvh_mutex_unlock(&global_lock);
+        _epggrab_module_grab((epggrab_module_int_t *)mod);
+        tvh_mutex_lock(&global_lock);
+      }
+      mod = LIST_NEXT(mod, link);
     }
+    tvh_mutex_unlock(&global_lock);
   }
 
   return NULL;
@@ -277,6 +285,7 @@ static void _epggrab_load ( void )
   eit_load();
   opentv_load();
   xmltv_load();
+  xmltv_source_load();
 }
 
 /* **************************************************************************
@@ -605,6 +614,7 @@ void epggrab_init ( void )
   idclass_register(&epggrab_mod_ext_class);
   idclass_register(&epggrab_mod_ext_xmltv_class);
   idclass_register(&epggrab_mod_ota_class);
+  idclass_register(&epggrab_xmltv_source_class);
 
   epggrab_channel_init();
 
@@ -615,6 +625,8 @@ void epggrab_init ( void )
   opentv_init();
 #endif
   xmltv_init();
+  xmltv_source_init();
+  json_init();
 
   /* Initialise the OTA subsystem */
   epggrab_ota_init();
@@ -643,6 +655,10 @@ void epggrab_done ( void )
   tvh_cond_signal(&epggrab_data_cond, 0);
   pthread_join(epggrab_tid, NULL);
   pthread_join(epggrab_data_tid, NULL);
+
+  /* Dynamic modules first (stops the source fetch thread) */
+  xmltv_source_done();
+  json_done();
 
   tvh_mutex_lock(&global_lock);
   while ((mod = LIST_FIRST(&epggrab_modules)) != NULL) {

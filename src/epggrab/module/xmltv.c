@@ -1066,7 +1066,7 @@ static int _xmltv_parse_tv
   return gsave;
 }
 
-static int _xmltv_parse
+int xmltv_parse
   ( void *mod, htsmsg_t *data, epggrab_stats_t *stats )
 {
   htsmsg_t *tags, *tv;
@@ -1122,7 +1122,7 @@ static int _xmltv_parse
      "If this option is not ticked then we continue to map " \
      "xmltv categories to genres and supply both to clients.")
 
-static htsmsg_t *
+htsmsg_t *
 xmltv_dn_chnum_list ( void *o, const char *lang )
 {
   static const struct strtab tab[] = {
@@ -1243,7 +1243,7 @@ static void _xmltv_load_grabbers ( void )
         epggrab_module_int_create(NULL, &epggrab_mod_int_xmltv_class,
                                   &outbuf[p], LS_XMLTV, "xmltv",
                                   name, 3, &outbuf[p],
-                                  NULL, _xmltv_parse, NULL);
+                                  NULL, xmltv_parse, NULL);
         p = n = i + 1;
       } else if ( outbuf[i] == '\\') {
         memmove(outbuf, outbuf + 1, strlen(outbuf));
@@ -1294,7 +1294,7 @@ static void _xmltv_load_grabbers ( void )
             } else {
               epggrab_module_int_create(NULL, &epggrab_mod_int_xmltv_class,
                                         bin, LS_XMLTV, "xmltv", name, 3, bin,
-                                        NULL, _xmltv_parse, NULL);
+                                        NULL, xmltv_parse, NULL);
             }
             free(outbuf);
           } else {
@@ -1315,7 +1315,7 @@ void xmltv_init ( void )
   /* External module */
   epggrab_module_ext_create(NULL, &epggrab_mod_ext_xmltv_class,
                             "xmltv", LS_XMLTV, "xmltv", "XMLTV", 3, "xmltv",
-                            _xmltv_parse, NULL);
+                            xmltv_parse, NULL);
 
   /* Standard modules */
   _xmltv_load_grabbers();

@@ -179,6 +179,8 @@ struct epggrab_module
   int                          enabled;   ///< Whether the module is enabled
   int                          active;    ///< Whether the module is active
   int                          priority;  ///< Priority of the module
+  int                          dynamic;   ///< Created at runtime (own scheduler,
+                                          ///< may be destroyed while running)
   epggrab_channel_tree_t       channels;  ///< Channel list
 
   /* Automatic EPG channel -> channel matching */
@@ -371,6 +373,21 @@ extern struct epggrab_channel_queue epggrab_channel_entries;
 epggrab_module_t* epggrab_module_find_by_id ( const char *id );
 const char * epggrab_module_type(epggrab_module_t *mod);
 const char * epggrab_module_get_status(epggrab_module_t *mod);
+
+/*
+ * XMLTV sources (url / file:// / pipe://)
+ */
+extern const idclass_t epggrab_xmltv_source_class;
+
+void      epggrab_xmltv_source_grid
+  ( idnode_set_t *ins, idnode_filter_t *filter, const char *lang );
+idnode_t *epggrab_xmltv_source_create ( htsmsg_t *conf );
+int       epggrab_xmltv_source_run ( const char *uuid );
+
+/*
+ * JSON EPG ingest
+ */
+int       epggrab_json_ingest ( htsmsg_t *payload, htsmsg_t **resp );
 
 /*
  * Data queue
