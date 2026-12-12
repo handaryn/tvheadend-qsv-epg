@@ -107,6 +107,9 @@ streaming_component_type2codec_id(streaming_component_type_t type)
   case SCT_HEVC:
     codec_id = AV_CODEC_ID_HEVC;
     break;
+  case SCT_AV1:
+    codec_id = AV_CODEC_ID_AV1;
+    break;
   case SCT_THEORA:
     codec_id = AV_CODEC_ID_THEORA;
     break;
@@ -173,6 +176,9 @@ codec_id2streaming_component_type(enum AVCodecID id)
     break;
   case AV_CODEC_ID_HEVC:
     type = SCT_HEVC;
+    break;
+  case AV_CODEC_ID_AV1:
+    type = SCT_AV1;
     break;
   case AV_CODEC_ID_THEORA:
     type = SCT_THEORA;

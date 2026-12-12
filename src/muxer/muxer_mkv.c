@@ -318,6 +318,12 @@ mk_build_tracks(mk_muxer_t *mk, streaming_start_t *ss)
       mk->cluster_maxsize = 10000000;
       break;
 
+    case SCT_AV1:
+      tracktype = 1;
+      codec_id = "V_AV1";
+      mk->cluster_maxsize = 20000000;
+      break;
+
     case SCT_THEORA:
       tracktype = 1;
       codec_id = "V_THEORA";
@@ -406,6 +412,7 @@ disable:
 
     switch(ssc->es_type) {
     case SCT_HEVC:
+    case SCT_AV1:
     case SCT_H264:
     case SCT_MPEG2VIDEO:
     case SCT_MP4A:

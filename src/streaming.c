@@ -585,6 +585,7 @@ static struct strtab streamtypetab[] = {
   { "VP8",        SCT_VP8 },
   { "VORBIS",     SCT_VORBIS },
   { "HEVC",       SCT_HEVC },
+  { "AV1",        SCT_AV1 },
   { "VP9",        SCT_VP9 },
   { "THEORA",     SCT_THEORA },
   { "OPUS",       SCT_OPUS },
