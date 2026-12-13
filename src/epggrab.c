@@ -31,6 +31,7 @@
 #include "epg.h"
 #include "epggrab.h"
 #include "epggrab/private.h"
+#include "epggrab/enricher.h"
 #include "channels.h"
 #include "spawn.h"
 #include "htsmsg_xml.h"
@@ -617,6 +618,7 @@ void epggrab_init ( void )
   idclass_register(&epggrab_xmltv_source_class);
 
   epggrab_channel_init();
+  epggrab_enricher_init();
 
   /* Initialise modules */
 #if ENABLE_MPEGTS
@@ -692,4 +694,7 @@ void epggrab_done ( void )
   epggrab_channel_done();
   memoryinfo_unregister(&epggrab_data_memoryinfo);
   tvh_mutex_unlock(&global_lock);
+
+  /* All grabbers are stopped now - flush the enricher cache */
+  epggrab_enricher_done();
 }

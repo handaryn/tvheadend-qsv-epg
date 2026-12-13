@@ -1132,6 +1132,7 @@ function accessUpdate(o) {
         tvheadend.epggrab_base(chepg);
         tvheadend.epggrab_mod(chepg);
         tvheadend.epggrab_sources(chepg);
+        tvheadend.epggrab_enrichers(chepg);
         tvheadend.ratinglabel(chepg);
 
         cp.add(chepg);

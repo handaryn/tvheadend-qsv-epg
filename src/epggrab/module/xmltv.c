@@ -40,6 +40,7 @@
 #include "epg.h"
 #include "epggrab.h"
 #include "epggrab/private.h"
+#include "epggrab/enricher.h"
 
 #define XMLTV_FIND "tv_find_grabbers"
 #define XMLTV_GRAB "tv_grab_"
@@ -1076,6 +1077,9 @@ int xmltv_parse
 
   if((tv = htsmsg_get_map(tags, "tv")) == NULL)
     return 0;
+
+  /* Enrich the XMLTV tree in place (no global_lock held here) */
+  epggrab_enricher_run(((epggrab_module_t *)mod)->id, tv);
 
   return _xmltv_parse_tv(mod, tv, stats);
 }

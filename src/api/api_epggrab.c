@@ -22,6 +22,7 @@
 #include "api.h"
 #include "htsmsg_json.h"
 #include "epggrab.h"
+#include "epggrab/enricher.h"
 
 static void
 api_epggrab_channel_grid
@@ -176,6 +177,9 @@ void api_epggrab_init ( void )
     { "epggrab/config/save",  ACCESS_ADMIN, api_idnode_save_simple, &epggrab_conf.idnode },
     { "epggrab/ota/trigger",  ACCESS_ADMIN, api_epggrab_ota_trigger, NULL },
     { "epggrab/internal/rerun",  ACCESS_ADMIN, api_epggrab_rerun_internal, NULL },
+
+    { "epggrab/enricher/load", ACCESS_ADMIN, api_idnode_load_simple, &epggrab_enricher_conf.idnode },
+    { "epggrab/enricher/save", ACCESS_ADMIN, api_idnode_save_simple, &epggrab_enricher_conf.idnode },
 
     { "epggrab/source/class", ACCESS_ADMIN, api_idnode_class, (void*)&epggrab_xmltv_source_class },
     { "epggrab/source/grid",  ACCESS_ADMIN, api_idnode_grid, api_epggrab_source_grid },

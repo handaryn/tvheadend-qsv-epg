@@ -178,3 +178,17 @@ tvheadend.epggrab_sources = function(panel, index) {
     return panel;
 
 };
+
+tvheadend.epggrab_enrichers = function(panel, index) {
+
+    tvheadend.idnode_simple(panel, {
+        url: 'api/epggrab/enricher',
+        title: _('EPG Enrichers'),
+        iconCls: 'baseconf',
+        comet: 'epggrab_enricher',
+        tabIndex: index,
+        width: 600,
+        labelWidth: 220
+    });
+
+};
