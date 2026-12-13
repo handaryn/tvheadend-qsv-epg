@@ -253,6 +253,16 @@ tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
     }
 #endif
 
+    // Preserve HDR / BT.2020 / HLG / PQ color metadata on output encoder
+    if (self->iavctx->color_primaries != AVCOL_PRI_UNSPECIFIED)
+        self->oavctx->color_primaries = self->iavctx->color_primaries;
+    if (self->iavctx->color_trc != AVCOL_TRC_UNSPECIFIED)
+        self->oavctx->color_trc = self->iavctx->color_trc;
+    if (self->iavctx->colorspace != AVCOL_SPC_UNSPECIFIED)
+        self->oavctx->colorspace = self->iavctx->colorspace;
+    if (self->iavctx->color_range != AVCOL_RANGE_UNSPECIFIED)
+        self->oavctx->color_range = self->iavctx->color_range;
+
     // XXX: is this a safe assumption?
     if (!self->iavctx->framerate.num) {
         self->iavctx->framerate = av_make_q(30, 1);

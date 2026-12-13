@@ -118,12 +118,27 @@ qsv_encode_setup_context(AVCodecContext *avctx)
     TVHContext *ctx = avctx->opaque;
     AVBufferRef *device_ref = NULL, *frames_ref = NULL;
     AVHWFramesContext *frames_ctx = NULL;
+    enum AVPixelFormat sw_fmt = QSV_SW_FORMAT;
     int ret;
 
     if (avctx->width <= 0 || avctx->height <= 0) {
         tvherror(LS_TRANSCODE, "qsv: invalid encoder size %dx%d",
                  avctx->width, avctx->height);
         return AVERROR(EINVAL);
+    }
+
+    /* Auto-select 10-bit P010 for 10-bit HDR sources on HEVC / AV1 QSV */
+    if (ctx && ctx->iavctx &&
+        (avctx->codec_id == AV_CODEC_ID_HEVC || avctx->codec_id == AV_CODEC_ID_AV1)) {
+        enum AVPixelFormat in_fmt =
+            ctx->iavctx->sw_pix_fmt != AV_PIX_FMT_NONE ?
+            ctx->iavctx->sw_pix_fmt : ctx->iavctx->pix_fmt;
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in_fmt);
+        if (desc && desc->comp[0].depth > 8) {
+            sw_fmt = AV_PIX_FMT_P010LE;
+            if (avctx->codec_id == AV_CODEC_ID_HEVC && avctx->profile <= 0)
+                avctx->profile = FF_PROFILE_HEVC_MAIN_10;
+        }
     }
 
     if (!(device_ref = tvhqsv_device_get(ctx->profile->device))) {
@@ -136,7 +151,7 @@ qsv_encode_setup_context(AVCodecContext *avctx)
     }
     frames_ctx = (AVHWFramesContext *)frames_ref->data;
     frames_ctx->format            = AV_PIX_FMT_QSV;
-    frames_ctx->sw_format         = QSV_SW_FORMAT;
+    frames_ctx->sw_format         = sw_fmt;
     frames_ctx->width             = avctx->width;
     frames_ctx->height            = avctx->height;
     frames_ctx->initial_pool_size =
@@ -147,23 +162,23 @@ qsv_encode_setup_context(AVCodecContext *avctx)
         tvherror(LS_TRANSCODE,
                  "qsv: failed to initialise %dx%d %s frame pool (%d surfaces): %s",
                  avctx->width, avctx->height,
-                 av_get_pix_fmt_name(QSV_SW_FORMAT),
+                 av_get_pix_fmt_name(sw_fmt),
                  frames_ctx->initial_pool_size, av_err2str(ret));
         av_buffer_unref(&frames_ref);
         av_buffer_unref(&device_ref);
         return ret;
     }
 
-    tvhdebug(LS_TRANSCODE, "qsv: %dx%d %s frame pool with %d surfaces",
-             avctx->width, avctx->height, av_get_pix_fmt_name(QSV_SW_FORMAT),
-             frames_ctx->initial_pool_size);
+    tvhinfo(LS_TRANSCODE, "qsv: %dx%d %s frame pool with %d surfaces",
+            avctx->width, avctx->height, av_get_pix_fmt_name(sw_fmt),
+            frames_ctx->initial_pool_size);
 
     /* the frames context keeps its own reference to the device */
     av_buffer_unref(&device_ref);
 
     av_buffer_unref(&avctx->hw_frames_ctx);
     avctx->hw_frames_ctx = frames_ref; // ownership transferred
-    avctx->sw_pix_fmt    = QSV_SW_FORMAT;
+    avctx->sw_pix_fmt    = sw_fmt;
     return 0;
 }
 
@@ -181,11 +196,10 @@ qsv_encode_upload_frame(AVCodecContext *avctx, AVFrame *avframe)
         tvherror(LS_TRANSCODE, "qsv: upload without a frame pool");
         return AVERROR(EINVAL);
     }
-    if (avframe->format != QSV_SW_FORMAT) {
-        /* the filter graph is configured to always output NV12 */
+    if (avframe->format != avctx->sw_pix_fmt) {
         tvherror(LS_TRANSCODE, "qsv: unexpected input pix_fmt '%s' (want '%s')",
                  av_get_pix_fmt_name(avframe->format),
-                 av_get_pix_fmt_name(QSV_SW_FORMAT));
+                 av_get_pix_fmt_name(avctx->sw_pix_fmt));
         return AVERROR(EINVAL);
     }
 
