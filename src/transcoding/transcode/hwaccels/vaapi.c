@@ -324,6 +324,9 @@ tvhva_get_format(enum AVPixelFormat pix_fmt)
         //case AV_PIX_FMT_YUV420P: // the cake is a lie
         case AV_PIX_FMT_NV12:
             return VA_RT_FORMAT_YUV420;
+        case AV_PIX_FMT_YUV420P10LE:
+        case AV_PIX_FMT_P010LE:
+            return VA_RT_FORMAT_YUV420_10;
         case AV_PIX_FMT_YUV422P:
         case AV_PIX_FMT_UYVY422:
         case AV_PIX_FMT_YUYV422:
@@ -404,7 +407,8 @@ tvhva_context_check_constraints(TVHVAContext *self)
                 if ((sw_desc = av_pix_fmt_desc_get(sw_format)) &&
                     sw_desc->nb_components == io_desc->nb_components &&
                     sw_desc->log2_chroma_w == io_desc->log2_chroma_w &&
-                    sw_desc->log2_chroma_h == io_desc->log2_chroma_h) {
+                    sw_desc->log2_chroma_h == io_desc->log2_chroma_h &&
+                    sw_desc->comp[0].depth == io_desc->comp[0].depth) {
                     self->sw_format = sw_format;
                     break;
                 }
