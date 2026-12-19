@@ -172,6 +172,7 @@ http_client_shutdown ( http_client_t *hc, int force, int reconnect )
   hc->hc_shutdown = 1;
   if (ssl) {
     if (!ssl->shutdown) {
+      ERR_clear_error();
       SSL_shutdown(hc->hc_ssl->ssl);
       http_client_ssl_write_update(hc);
       ssl->shutdown = 1;
@@ -411,6 +412,11 @@ http_client_ssl_write_update( http_client_t *hc )
   return 0;
 }
 
+/*
+ * Note: SSL_get_error() inspects the error queue, which is shared by all
+ *       connections handled in the thread. It must be empty before each SSL
+ *       I/O call, otherwise a failure of one connection breaks the others.
+ */
 static ssize_t
 http_client_ssl_recv( http_client_t *hc, void *buf, size_t len )
 {
@@ -418,6 +424,7 @@ http_client_ssl_recv( http_client_t *hc, void *buf, size_t len )
   int e;
 
   while (1) {
+    ERR_clear_error();
     r = SSL_read(hc->hc_ssl->ssl, buf, len);
     if (r > 0)
       return r;
@@ -461,6 +468,7 @@ http_client_ssl_send( http_client_t *hc, const void *buf, size_t len )
     http_client_ssl_peer_verify(hc, 1); /* default method - verify */
   while (1) {
     if (!ssl->connected) {
+      ERR_clear_error();
       r = SSL_connect(ssl->ssl);
       if (r > 0) {
         ssl->connected = 1;
@@ -479,6 +487,7 @@ http_client_ssl_send( http_client_t *hc, const void *buf, size_t len )
       }
     } else {
 write:
+      ERR_clear_error();
       r = SSL_write(ssl->ssl, buf, len);
     }
     if (r > 0) {
@@ -528,6 +537,7 @@ http_client_ssl_shutdown( http_client_t *hc )
   int e;
 
   while (1) {
+    ERR_clear_error();
     r = SSL_shutdown(hc->hc_ssl->ssl);
     if (r > 0) {
       /* everything done, bail-out completely */
