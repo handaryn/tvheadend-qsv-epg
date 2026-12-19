@@ -276,25 +276,36 @@ dvr_cutpoint_list_destroy (dvr_cutpoint_list_t *list)
 }
 
 /*
+ * Other files created by comskip for a recording
+ */
+static const char * const dvr_cutpoint_extra_files[] = { "ffmeta" };
+
+/*
  * Delete cutpoint files
  */
 void
 dvr_cutpoint_delete_files (const char *s)
 {
+  const char *ext;
   char *path, *dot;
   int i;
 
-  // TODO: harcoded 3 for max extension, plus 1 for . and one for termination
-  path = alloca(strlen(s) + 5);
+  // TODO: harcoded 6 for max extension, plus 1 for . and one for termination
+  path = alloca(strlen(s) + 8);
 
   /* Check each cutlist extension */
-  for (i = 0; i < ARRAY_SIZE(dvr_cutpoint_parsers); i++) {
+  for (i = 0; i < ARRAY_SIZE(dvr_cutpoint_parsers) +
+                  ARRAY_SIZE(dvr_cutpoint_extra_files); i++) {
+
+    ext = i < ARRAY_SIZE(dvr_cutpoint_parsers) ?
+            dvr_cutpoint_parsers[i].ext :
+            dvr_cutpoint_extra_files[i - ARRAY_SIZE(dvr_cutpoint_parsers)];
 
     strcpy(path, s);
     if ((dot = (strrchr(path, '.') + 1)))
       *dot = 0;
 
-    strcat(path, dvr_cutpoint_parsers[i].ext);
+    strcat(path, ext);
 
     /* Check file exists */
     if (access(path, F_OK))

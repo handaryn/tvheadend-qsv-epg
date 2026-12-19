@@ -319,6 +319,7 @@ SRCS-2 = \
 	src/api/api_intlconv.c \
 	src/api/api_access.c \
 	src/api/api_dvr.c \
+	src/api/api_comskip.c \
 	src/api/api_caclient.c \
 	src/api/api_profile.c \
 	src/api/api_bouquet.c \
@@ -358,7 +359,8 @@ SRCS-2 += \
 	src/dvr/dvr_vfsmgr.c \
 	src/dvr/dvr_config.c \
 	src/dvr/dvr_cutpoints.c \
-	src/dvr/dvr_framegrab.c
+	src/dvr/dvr_framegrab.c \
+	src/dvr/dvr_comskip.c
 
 SRCS-2 += \
 	src/webui/webui.c \

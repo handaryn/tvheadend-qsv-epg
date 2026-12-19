@@ -1164,6 +1164,7 @@ function accessUpdate(o) {
             items: []
         });
         tvheadend.dvr_settings(tsdvr);
+        tvheadend.comskip(tsdvr);
         if (tvheadend.capabilities.indexOf('timeshift') !== -1)
             tvheadend.timeshift(tsdvr);
 

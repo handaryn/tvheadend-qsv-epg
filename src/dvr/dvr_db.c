@@ -22,6 +22,7 @@
 #include "tvheadend.h"
 #include "settings.h"
 #include "dvr.h"
+#include "dvr_comskip.h"
 #include "htsp_server.h"
 #include "streaming.h"
 #include "intlconv.h"
@@ -2978,6 +2979,7 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
     /* the EPG might have been enriched while recording */
     int changed = dvr_entry_inherit_artwork(de, de->de_bcast, 0);
     dvr_framegrab_enqueue(de);
+    dvr_comskip_enqueue(de);
     if (changed)
       dvr_entry_changed(de);
   }
@@ -5087,6 +5089,7 @@ dvr_entry_delete(dvr_entry_t *de)
       rdir = cfg->dvr_storage;
 
     dvr_vfs_remove_entry(de);
+    dvr_comskip_cancel(de);
     HTSMSG_FOREACH(f, de->de_files) {
       m = htsmsg_field_get_map(f);
       if (m == NULL) continue;

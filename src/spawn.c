@@ -19,6 +19,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -60,6 +62,7 @@ typedef struct spawn {
   pid_t pid;
   const char *name;
   int64_t killed;
+  spawn_result_t *result;
 } spawn_t;
 
 static void spawn_reaper(void);
@@ -267,6 +270,10 @@ spawn_reap(pid_t wpid, char *stxt, size_t stxtlen)
   }
 
   if(s != NULL) {
+    if (s->result) {
+      s->result->status = res;
+      s->result->done = 1;
+    }
     LIST_REMOVE(s, link);
     free((void *)s->name);
     free(s);
@@ -816,6 +823,128 @@ spawnv(const char *prog, char *argv[], pid_t *pid, int redir_stdout, int redir_s
   if (argv[0] == bin)
     argv[0] = NULL;
   return 0;
+}
+
+/**
+ * Execute the given program (full path) directly, without a shell and with
+ * an increased nice level. Both stdout and stderr are returned through one
+ * pipe. The exit status is stored to result, see spawn_wait().
+ */
+int
+spawn_with_output(const char *prog, char *argv[], int nice_level,
+                  int *rd, pid_t *pid, spawn_result_t *result)
+{
+  spawn_t *s;
+  sigset_t set;
+  pid_t p;
+  int fd[2], f, maxfd, prio, flags;
+
+  result->done = 0;
+  result->status = 0;
+
+  s = calloc(1, sizeof(spawn_t));
+  s->name = strdup(prog);
+  s->result = result;
+  prio = getpriority(PRIO_PROCESS, 0) + nice_level;
+  maxfd = sysconf(_SC_OPEN_MAX);
+
+  tvh_mutex_lock(&fork_lock);
+
+  if (pipe(fd) == -1) {
+    tvh_mutex_unlock(&fork_lock);
+    goto error;
+  }
+
+  /*
+   * The process may finish at any time and any thread may reap it, so
+   * the spawn list is locked until the process is registered there.
+   */
+  tvh_mutex_lock(&spawn_mutex);
+  p = fork();
+
+  if (p == 0) {
+    /* Only async-signal-safe functions here */
+    setpgid(0, 0);
+    setpriority(PRIO_PROCESS, 0, prio);
+    signal(SIGPIPE, SIG_DFL);
+    sigemptyset(&set);
+    sigprocmask(SIG_SETMASK, &set, NULL);
+    /* the pipe descriptors must not collide with 0-2 */
+    f = fcntl(fd[1], F_DUPFD, 3);
+    close(0);
+    if (f < 0 || open("/dev/null", O_RDWR) != 0 ||
+        dup2(f, 1) < 0 || dup2(f, 2) < 0)
+      _exit(127);
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U))
+#endif
+      for (f = 3; f < maxfd; f++)
+        close(f);
+    execv(prog, argv);
+    _exit(127);
+  }
+
+  if (p > 0) {
+    s->pid = p;
+    LIST_INSERT_HEAD(&spawns, s, link);
+    /* same as in the child, whoever is the first */
+    setpgid(p, p);
+  }
+  tvh_mutex_unlock(&spawn_mutex);
+
+  if (p > 0 && (flags = fcntl(fd[0], F_GETFD)) >= 0)
+    fcntl(fd[0], F_SETFD, flags | FD_CLOEXEC);
+  tvh_mutex_unlock(&fork_lock);
+
+  close(fd[1]);
+  if (p < 0) {
+    tvherror(LS_SPAWN, "Unable to fork() for \"%s\" -- %s",
+             prog, strerror(errno));
+    close(fd[0]);
+    goto error;
+  }
+  *rd = fd[0];
+  *pid = p;
+  return 0;
+
+error:
+  free((char *)s->name);
+  free(s);
+  return -1;
+}
+
+/**
+ * Check, if the process started by spawn_with_output() has finished.
+ * Returns zero and the exit status or -EAGAIN.
+ */
+int
+spawn_wait(spawn_result_t *result, int *status)
+{
+  int r = -EAGAIN;
+
+  spawn_reaper();
+  tvh_mutex_lock(&spawn_mutex);
+  if (result->done) {
+    *status = result->status;
+    r = 0;
+  }
+  tvh_mutex_unlock(&spawn_mutex);
+  return r;
+}
+
+/**
+ * The result is not going to be used anymore
+ */
+void
+spawn_forget(spawn_result_t *result)
+{
+  spawn_t *s;
+
+  tvh_mutex_lock(&spawn_mutex);
+  LIST_FOREACH(s, &spawns, link)
+    if (s->result == result)
+      s->result = NULL;
+  tvh_mutex_unlock(&spawn_mutex);
 }
 
 /*

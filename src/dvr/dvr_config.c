@@ -26,6 +26,7 @@
 
 #include "tvheadend.h"
 #include "dvr.h"
+#include "dvr_comskip.h"
 #include "htsp_server.h"
 #include "streaming.h"
 #include "intlconv.h"
@@ -1612,6 +1613,7 @@ dvr_init(void)
   dvr_timerec_update();
   dvr_disk_space_init();
   dvr_framegrab_init();
+  dvr_comskip_init();
 }
 
 /**
@@ -1626,6 +1628,7 @@ dvr_done(void)
   dvr_inotify_done();
 #endif
   dvr_framegrab_done();
+  dvr_comskip_done();
   tvh_mutex_lock(&global_lock);
   dvr_entry_done();
   while ((cfg = LIST_FIRST(&dvrconfigs)) != NULL)

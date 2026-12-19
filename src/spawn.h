@@ -37,6 +37,22 @@ int spawn_with_passthrough(const char *prog, char *argv[], char *envp[],
 
 int spawnv(const char *prog, char *argv[], pid_t *pid, int redir_stdout, int redir_stderr);
 
+/*
+ * Exit status of a process started by spawn_with_output(). It must stay valid
+ * until spawn_wait() returns something else than -EAGAIN.
+ */
+typedef struct spawn_result {
+  int done;
+  int status;   /* exit code or -EIO (killed by a signal) */
+} spawn_result_t;
+
+int spawn_with_output(const char *prog, char *argv[], int nice_level,
+                      int *rd, pid_t *pid, spawn_result_t *result);
+
+int spawn_wait(spawn_result_t *result, int *status);
+
+void spawn_forget(spawn_result_t *result);
+
 int spawn_reap(pid_t pid, char *stxt, size_t stxtlen);
 
 int spawn_kill(pid_t pid, int sig, int timeout);
