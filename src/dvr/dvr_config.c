@@ -1611,6 +1611,7 @@ dvr_init(void)
   dvr_autorec_update();
   dvr_timerec_update();
   dvr_disk_space_init();
+  dvr_framegrab_init();
 }
 
 /**
@@ -1624,6 +1625,7 @@ dvr_done(void)
 #if ENABLE_INOTIFY
   dvr_inotify_done();
 #endif
+  dvr_framegrab_done();
   tvh_mutex_lock(&global_lock);
   dvr_entry_done();
   while ((cfg = LIST_FIRST(&dvrconfigs)) != NULL)

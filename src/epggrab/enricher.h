@@ -36,6 +36,8 @@ typedef struct epggrab_enricher_conf {
   int       tvdb_max_lookups;    ///< Max. remote lookups per XMLTV import
   int       tvdb_cache_ttl_days;
   char     *tvdb_last_stats;     ///< Read-only, statistics of the last run
+  char     *tmdb_api_key;        ///< Optional, TMDB artwork fallback
+  int       framegrab_enabled;   ///< Recordings: artwork from the video
 } epggrab_enricher_conf_t;
 
 extern epggrab_enricher_conf_t epggrab_enricher_conf;
@@ -48,8 +50,14 @@ void epggrab_enricher_done ( void );
  * Enrich a parsed XMLTV <tv> element in place (before it is imported).
  *
  * Must be called WITHOUT global_lock held - it may perform blocking
- * network I/O (TheTVDB lookups).
+ * network I/O (TheTVDB and TMDB lookups).
  */
 void epggrab_enricher_run ( const char *modid, htsmsg_t *tv );
+
+/*
+ * Get the widescreen artwork URL from the XMLTV <programme> tags:
+ * <image type="backdrop">URL</image>
+ */
+const char *epggrab_enricher_get_backdrop ( htsmsg_t *tags );
 
 #endif /* __EPGGRAB_ENRICHER_H__ */

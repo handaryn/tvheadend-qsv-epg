@@ -846,6 +846,15 @@ dvr_cutpoint_list_t *dvr_get_cutpoint_list (dvr_entry_t *de);
 void dvr_cutpoint_list_destroy (dvr_cutpoint_list_t *list);
 
 /**
+ * Artwork from the recorded video
+ */
+
+void dvr_framegrab_init(void);
+void dvr_framegrab_done(void);
+void dvr_framegrab_enqueue(dvr_entry_t *de);
+void dvr_framegrab_remove(dvr_entry_t *de);
+
+/**
  *
  */
 

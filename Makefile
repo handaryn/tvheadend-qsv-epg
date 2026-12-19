@@ -357,7 +357,8 @@ SRCS-2 += \
 	src/dvr/dvr_timerec.c \
 	src/dvr/dvr_vfsmgr.c \
 	src/dvr/dvr_config.c \
-	src/dvr/dvr_cutpoints.c
+	src/dvr/dvr_cutpoints.c \
+	src/dvr/dvr_framegrab.c
 
 SRCS-2 += \
 	src/webui/webui.c \

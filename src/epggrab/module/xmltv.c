@@ -710,7 +710,7 @@ xmltv_appendit(lang_str_t **_desc, string_list_t *list,
  */
 static int _xmltv_parse_programme_tags
   (epggrab_module_t *mod, channel_t *ch, htsmsg_t *tags,
-   time_t start, time_t stop, const char *icon,
+   time_t start, time_t stop, const char *icon, const char *fanart,
    epggrab_stats_t *stats)
 {
   const int scrape_extra = ((epggrab_module_int_t *)mod)->xmltv_scrape_extra;
@@ -868,6 +868,8 @@ static int _xmltv_parse_programme_tags
 
   if (icon)
     save |= epg_broadcast_set_image(ebc, icon, &changes);
+  if (fanart)
+    save |= epg_broadcast_set_fanart(ebc, fanart, &changes);
 
   save |= epg_broadcast_set_first_aired(ebc, first_aired, &changes);
 
@@ -900,7 +902,7 @@ static int _xmltv_parse_programme
 {
   int chsave = 0, save = 0;
   htsmsg_t *attribs, *tags, *subtag;
-  const char *s, *chid, *icon = NULL;
+  const char *s, *chid, *icon = NULL, *fanart;
   time_t start, stop;
   channel_t *ch;
   epggrab_channel_t *ec;
@@ -925,6 +927,7 @@ static int _xmltv_parse_programme
   if((subtag  = htsmsg_get_map(tags,    "icon"))   != NULL &&
      (attribs = htsmsg_get_map(subtag,  "attrib")) != NULL)
     icon = htsmsg_get_str(attribs, "src");
+  fanart = epggrab_enricher_get_backdrop(tags);
 
   if(stop <= start || stop <= gclk()) return 0;
 
@@ -933,7 +936,7 @@ static int _xmltv_parse_programme
     ch = (channel_t *)ilm->ilm_in2;
     if (!ch->ch_enabled || ch->ch_epg_parent) continue;
     save |= _xmltv_parse_programme_tags(mod, ch, tags,
-                                        start, stop, icon, stats);
+                                        start, stop, icon, fanart, stats);
   }
   return save;
 }

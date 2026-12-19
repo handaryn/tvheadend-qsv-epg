@@ -25,10 +25,12 @@
  *
  *   - DVB genre:  <category> mapped to a EN 300 468 genre name
  *   - SxxExx:     <episode-num system="xmltv_ns">
- *   - TheTVDB:    <icon src="">, <desc>, <date>, <category>
+ *   - TheTVDB:    <icon src=""> (2:3 poster), <image type="backdrop">
+ *                 (16:9 fanart), <desc>, <date>, <category>
+ *   - TMDB:       artwork which is not available on TheTVDB
  *
  * Locking: the whole run is serialized by enricher_mutex (protects the
- * TheTVDB cache and token). global_lock is only taken briefly to snapshot
+ * lookup cache and the TheTVDB token). global_lock is only taken briefly to snapshot
  * the configuration and to publish the statistics, it is NEVER held
  * across network I/O. Lock order: enricher_mutex -> global_lock.
  */
@@ -50,7 +52,12 @@
 #include "epggrab.h"
 #include "epggrab/enricher.h"
 
+#ifndef TVDB_API /* might be overridden for testing */
 #define TVDB_API              "https://api4.thetvdb.com/v4"
+#endif
+#define TVDB_ARTWORKS         "https://artworks.thetvdb.com"
+#define TVDB_ART_SERIES_BG    3                /* /artwork/types */
+#define TVDB_ART_MOVIE_BG     15
 #define TVDB_TIMEOUT_SEC      15
 #define TVDB_MAX_BODY         (4 * 1024 * 1024)
 #define TVDB_SEARCH_LIMIT     5
@@ -58,6 +65,11 @@
 #define TVDB_MAX_ERRORS       3                /* consecutive, per run */
 #define TVDB_CACHE_FILE       "epggrab/tvdb_cache.json"
 #define TVDB_TOKEN_FILE       "epggrab/tvdb_token.json"
+
+#ifndef TMDB_API
+#define TMDB_API              "https://api.themoviedb.org/3"
+#endif
+#define TMDB_IMAGES           "https://image.tmdb.org/t/p"
 
 #define ENR_KEY_MAX           200              /* htsmsg field name limit */
 
@@ -77,7 +89,9 @@ typedef struct enr_run {
   int     dvb_genre;
   int     sxxexx;
   int     tvdb;
+  int     tmdb;
   char   *api_key;
+  char   *tmdb_key;
   char   *pin;
   int     max_lookups;
   time_t  ttl;
@@ -85,6 +99,8 @@ typedef struct enr_run {
   /* state */
   int     tvdb_stop;
   int     tvdb_errors_seq;
+  int     tmdb_stop;
+  int     tmdb_errors_seq;
   /* statistics */
   int     programmes;
   int     genres_added;
@@ -95,6 +111,9 @@ typedef struct enr_run {
   int     tvdb_errors;
   int     tvdb_cached;
   int     tvdb_applied;
+  int     tmdb_lookups;
+  int     tmdb_found;
+  int     tmdb_errors;
 } enr_run_t;
 
 static inline int
@@ -124,6 +143,31 @@ enr_add_element ( htsmsg_t *tags, const char *name, const char *cdata,
   if (cdata)
     htsmsg_add_str(e, "cdata", cdata);
   htsmsg_add_msg(tags, name, e);
+}
+
+static inline int
+enr_is_http_url ( const char *s )
+{
+  return s && (!strncmp(s, "http://", 7) || !strncmp(s, "https://", 8));
+}
+
+const char *
+epggrab_enricher_get_backdrop ( htsmsg_t *tags )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *e;
+  const char *s;
+
+  HTSMSG_FOREACH(f, tags) {
+    if (strcmp(htsmsg_field_name(f), "image") ||
+        (e = htsmsg_get_map_by_field(f)) == NULL ||
+        (s = htsmsg_xml_get_attr_str(e, "type")) == NULL ||
+        strcmp(s, "backdrop"))
+      continue;
+    if (enr_is_http_url(s = htsmsg_get_str(e, "cdata")))
+      return s;
+  }
+  return NULL;
 }
 
 /*
@@ -828,6 +872,34 @@ tvdb_result_match ( htsmsg_t *r, const char *key )
 }
 
 /*
+ * Persons and companies have no usable artwork
+ */
+static int
+tvdb_type_match ( htsmsg_t *r )
+{
+  const char *s = htsmsg_get_str(r, "type");
+  return s == NULL || !strcmp(s, "series") || !strcmp(s, "movie");
+}
+
+/*
+ * Store the artwork URL (ignore the "missing image" placeholders)
+ */
+static int
+tvdb_add_artwork ( htsmsg_t *e, const char *name, const char *url )
+{
+  char buf[1024];
+
+  if (url && url[0] == '/') {
+    snprintf(buf, sizeof(buf), TVDB_ARTWORKS "%s", url);
+    url = buf;
+  }
+  if (!enr_is_http_url(url) || strstr(url, "/images/missing/"))
+    return 0;
+  htsmsg_set_str(e, name, url);
+  return 1;
+}
+
+/*
  * Build a cache entry from the search response
  */
 static htsmsg_t *
@@ -844,7 +916,8 @@ tvdb_entry_create ( enr_run_t *run, htsmsg_t *resp, const char *key )
 
   if ((list = htsmsg_get_list(resp, "data")) != NULL)
     HTSMSG_FOREACH(f, list)
-      if ((r = htsmsg_get_map_by_field(f)) != NULL && tvdb_result_match(r, key))
+      if ((r = htsmsg_get_map_by_field(f)) != NULL &&
+          tvdb_type_match(r) && tvdb_result_match(r, key))
         break;
   if (f == NULL || r == NULL) {
     htsmsg_add_s32(e, "found", 0);
@@ -854,12 +927,12 @@ tvdb_entry_create ( enr_run_t *run, htsmsg_t *resp, const char *key )
   htsmsg_add_s32(e, "found", 1);
   if ((s = htsmsg_get_str(r, "tvdb_id")) != NULL)
     htsmsg_add_str(e, "id", s);
+  if ((s = htsmsg_get_str(r, "type")) != NULL)
+    htsmsg_add_str(e, "type", s);
   if ((s = htsmsg_get_str(r, "name")) != NULL)
     htsmsg_add_str(e, "name", s);
-  if ((s = htsmsg_get_str(r, "image_url")) != NULL && s[0])
-    htsmsg_add_str(e, "img", s);
-  else if ((s = htsmsg_get_str(r, "thumbnail")) != NULL && s[0])
-    htsmsg_add_str(e, "img", s);
+  if (!tvdb_add_artwork(e, "img", htsmsg_get_str(r, "image_url")))
+    tvdb_add_artwork(e, "img", htsmsg_get_str(r, "thumbnail"));
   s = htsmsg_get_str(r, "overview");
   if ((s == NULL || !s[0]) && (ov = htsmsg_get_map(r, "overviews")) != NULL)
     s = htsmsg_get_str(ov, "eng");
@@ -884,30 +957,24 @@ tvdb_entry_create ( enr_run_t *run, htsmsg_t *resp, const char *key )
 }
 
 /*
- * Search the title, store the result into the cache.
- * Returns the cache entry or NULL on error.
+ * Authorized GET request (renews the token when required).
+ * Returns 0 and the HTTP status in *code or a negative value on error.
  */
-static htsmsg_t *
-tvdb_search ( enr_run_t *run, const char *title, const char *key )
+static int
+tvdb_get ( enr_run_t *run, const char *url, int *code, htsmsg_t **resp )
 {
-  htsmsg_t *resp, *e;
-  char *q, *url, *json = NULL;
-  int attempt, code = 0, r = -1;
-  size_t ul;
+  char *json = NULL;
+  int attempt, r = -1;
 
-  q = enr_url_encode(title);
-  ul = strlen(TVDB_API) + strlen(q) + 64;
-  url = malloc(ul);
-  snprintf(url, ul, TVDB_API "/search?query=%s&limit=%d", q, TVDB_SEARCH_LIMIT);
-  free(q);
-
+  *code = 0;
+  *resp = NULL;
   for (attempt = 0; attempt < 2; attempt++) {
     if (!tvdb_token_valid(run) && tvdb_login(run)) {
       run->tvdb_stop = 1;
-      break;
+      return -1;
     }
-    r = enr_http_request(url, enricher_token, NULL, &code, &json);
-    if (r == 0 && code == HTTP_STATUS_UNAUTHORIZED) {
+    r = enr_http_request(url, enricher_token, NULL, code, &json);
+    if (r == 0 && *code == HTTP_STATUS_UNAUTHORIZED) {
       /* token expired or revoked - login again */
       free(json);
       json = NULL;
@@ -917,31 +984,276 @@ tvdb_search ( enr_run_t *run, const char *title, const char *key )
     }
     break;
   }
+  if (r == 0 && *code == HTTP_STATUS_OK &&
+      (json == NULL || (*resp = htsmsg_json_deserialize(json)) == NULL))
+    r = -1;
+  free(json);
+  return r;
+}
+
+static void
+tvdb_error ( enr_run_t *run, const char *what, const char *title, int r, int code )
+{
+  run->tvdb_errors++;
+  if (!run->tvdb_stop)
+    tvhwarn(LS_EPGGRAB, "enricher: TheTVDB %s for '%s' failed (%s %d)",
+            what, title, r ? "connection error" : "http", code);
+  if (++run->tvdb_errors_seq >= TVDB_MAX_ERRORS)
+    run->tvdb_stop = 1;
+}
+
+/*
+ * Select the best background from the (extended) record
+ */
+static void
+tvdb_fanart_select ( htsmsg_t *e, htsmsg_t *resp, int type )
+{
+  htsmsg_t *data, *list, *a;
+  htsmsg_field_t *f;
+  const char *s, *best = NULL;
+  int64_t score, best_score = 0;
+
+  if ((data = htsmsg_get_map(resp, "data")) == NULL ||
+      (list = htsmsg_get_list(data, "artworks")) == NULL)
+    return;
+  HTSMSG_FOREACH(f, list) {
+    if ((a = htsmsg_get_map_by_field(f)) == NULL ||
+        htsmsg_get_s32_or_default(a, "type", 0) != type ||
+        (s = htsmsg_get_str(a, "image")) == NULL || !s[0])
+      continue;
+    score = htsmsg_get_s64_or_default(a, "score", 0);
+    if (!htsmsg_get_bool_or_default(a, "includesText", 0))
+      score += 1LL << 40; /* prefer clean artwork */
+    if (best == NULL || score > best_score) {
+      best = s;
+      best_score = score;
+    }
+  }
+  if (best)
+    tvdb_add_artwork(e, "fanart", best);
+}
+
+/*
+ * Look up the widescreen background of the found series / movie.
+ * Returns 0 when the lookup is finished (even if there's no artwork).
+ */
+static int
+tvdb_fanart ( enr_run_t *run, htsmsg_t *e, const char *title )
+{
+  const char *id = htsmsg_get_str(e, "id");
+  const char *type = htsmsg_get_str(e, "type");
+  htsmsg_t *resp;
+  char url[256];
+  int code, r, movie;
+
+  if (id == NULL || type == NULL || !id[0] ||
+      strspn(id, "0123456789") != strlen(id))
+    return 0;
+  movie = !strcmp(type, "movie");
+  if (movie)
+    snprintf(url, sizeof(url), TVDB_API "/movies/%s/extended", id);
+  else /* the extended record, but only with the wanted artworks */
+    snprintf(url, sizeof(url), TVDB_API "/series/%s/artworks?type=%d",
+             id, TVDB_ART_SERIES_BG);
+  r = tvdb_get(run, url, &code, &resp);
+  if (r == 0 && resp)
+    tvdb_fanart_select(e, resp, movie ? TVDB_ART_MOVIE_BG : TVDB_ART_SERIES_BG);
+  htsmsg_destroy(resp);
+  if (r == 0 && (code == HTTP_STATUS_OK || code == HTTP_STATUS_NOT_FOUND ||
+                 code == HTTP_STATUS_BAD_REQUEST))
+    return 0;
+  tvdb_error(run, "artwork lookup", title, r, code);
+  return -1;
+}
+
+/*
+ * Search the title, store the result into the cache.
+ * Returns the cache entry or NULL on error.
+ */
+static htsmsg_t *
+tvdb_search ( enr_run_t *run, const char *title, const char *key )
+{
+  htsmsg_t *resp, *e;
+  char *q, *url;
+  int code, r;
+  size_t ul;
+
+  q = enr_url_encode(title);
+  ul = strlen(TVDB_API) + strlen(q) + 64;
+  url = malloc(ul);
+  snprintf(url, ul, TVDB_API "/search?query=%s&limit=%d", q, TVDB_SEARCH_LIMIT);
+  free(q);
+  r = tvdb_get(run, url, &code, &resp);
   free(url);
 
-  e = NULL;
-  if (r == 0 && code == HTTP_STATUS_OK && json &&
-      (resp = htsmsg_json_deserialize(json)) != NULL) {
-    e = htsmsg_set_msg(enricher_cache, key, tvdb_entry_create(run, resp, key));
-    enricher_cache_dirty = 1;
-    htsmsg_destroy(resp);
+  if (resp == NULL) {
+    tvdb_error(run, "search", title, r, code);
+    return NULL;
   }
+
+  e = tvdb_entry_create(run, resp, key);
+  htsmsg_destroy(resp);
+  run->tvdb_errors_seq = 0;
+  if (htsmsg_get_s32_or_default(e, "found", 0))
+    run->tvdb_found++;
+  else
+    run->tvdb_notfound++;
+  /* without this flag, the lookup is repeated in the next run */
+  if (tvdb_fanart(run, e, title) == 0)
+    htsmsg_add_s32(e, "tvdb", 1);
+  enricher_cache_dirty = 1;
+  return htsmsg_set_msg(enricher_cache, key, e);
+}
+
+/* **************************************************************************
+ * TMDB - artwork fallback (enricher_mutex must be held)
+ * *************************************************************************/
+
+static int
+tmdb_result_match ( htsmsg_t *r, htsmsg_t *e, const char *key )
+{
+  static const char * const names[] = {
+    "title", "original_title", "name", "original_name"
+  };
+  const char *type = htsmsg_get_str(r, "media_type"), *s;
+  int i, y1, y2, movie;
+
+  if (type == NULL || (strcmp(type, "movie") && strcmp(type, "tv")))
+    return 0;
+  movie = !strcmp(type, "movie");
+
+  for (i = 0; i < ARRAY_SIZE(names); i++)
+    if (tvdb_name_match(htsmsg_get_str(r, names[i]), key))
+      break;
+  if (i >= ARRAY_SIZE(names))
+    return 0;
+
+  /* Must be the same programme when it's already known from TheTVDB */
+  if ((s = htsmsg_get_str(e, "type")) != NULL && movie != !strcmp(s, "movie"))
+    return 0;
+  if ((s = htsmsg_get_str(e, "year")) != NULL && (y1 = atoi(s)) > 0 &&
+      (s = htsmsg_get_str(r, movie ? "release_date" : "first_air_date")) &&
+      (y2 = atoi(s)) > 0 && abs(y1 - y2) > 1)
+    return 0;
+  return 1;
+}
+
+static int
+tmdb_add_artwork ( htsmsg_t *e, const char *name, htsmsg_t *r,
+                   const char *field, const char *size )
+{
+  const char *s = htsmsg_get_str(r, field);
+  char buf[512];
+
+  if (htsmsg_get_str(e, name) || s == NULL || s[0] != '/')
+    return 0;
+  snprintf(buf, sizeof(buf), TMDB_IMAGES "/%s%s", size, s);
+  htsmsg_set_str(e, name, buf);
+  return 1;
+}
+
+/*
+ * Add the missing artwork to the cache entry
+ */
+static void
+tmdb_search ( enr_run_t *run, const char *title, const char *key, htsmsg_t *e )
+{
+  /* API read access token (JWT) or the (v3) API key */
+  const int bearer = strchr(run->tmdb_key, '.') != NULL;
+  htsmsg_t *resp = NULL, *list, *m;
+  htsmsg_field_t *f;
+  char *q, *k, *url, *json = NULL;
+  int code = 0, r, n = 0;
+  size_t ul;
+
+  q = enr_url_encode(title);
+  k = enr_url_encode(bearer ? "" : run->tmdb_key);
+  ul = strlen(TMDB_API) + strlen(q) + strlen(k) + 64;
+  url = malloc(ul);
+  snprintf(url, ul, TMDB_API "/search/multi?query=%s%s%s",
+           q, bearer ? "" : "&api_key=", k);
+  free(q);
+  free(k);
+  run->tmdb_lookups++;
+  r = enr_http_request(url, bearer ? run->tmdb_key : NULL, NULL, &code, &json);
+  free(url);
+  if (r == 0 && code == HTTP_STATUS_OK && json)
+    resp = htsmsg_json_deserialize(json);
   free(json);
 
-  if (e) {
-    run->tvdb_errors_seq = 0;
-    if (htsmsg_get_s32_or_default(e, "found", 0))
-      run->tvdb_found++;
-    else
-      run->tvdb_notfound++;
-  } else {
-    run->tvdb_errors++;
-    if (!run->tvdb_stop)
-      tvhwarn(LS_EPGGRAB, "enricher: TheTVDB search for '%s' failed (%s %d)",
-              title, r ? "connection error" : "http", code);
-    if (++run->tvdb_errors_seq >= TVDB_MAX_ERRORS)
-      run->tvdb_stop = 1;
+  if (resp == NULL) {
+    run->tmdb_errors++;
+    if (r == 0 && code == HTTP_STATUS_UNAUTHORIZED) {
+      tvherror(LS_EPGGRAB, "enricher: TMDB API key is not valid");
+      run->tmdb_stop = 1;
+      return;
+    }
+    tvhwarn(LS_EPGGRAB, "enricher: TMDB search for '%s' failed (%s %d)",
+            title, r ? "connection error" : "http", code);
+    if (++run->tmdb_errors_seq >= TVDB_MAX_ERRORS)
+      run->tmdb_stop = 1;
+    return;
   }
+  run->tmdb_errors_seq = 0;
+
+  if ((list = htsmsg_get_list(resp, "results")) != NULL)
+    HTSMSG_FOREACH(f, list) {
+      if ((m = htsmsg_get_map_by_field(f)) == NULL ||
+          !tmdb_result_match(m, e, key))
+        continue;
+      n  = tmdb_add_artwork(e, "img", m, "poster_path", "w500");
+      n += tmdb_add_artwork(e, "fanart", m, "backdrop_path", "w1280");
+      if (n)
+        break;
+    }
+  htsmsg_destroy(resp);
+  if (n) {
+    htsmsg_set_s32(e, "found", 1);
+    run->tmdb_found++;
+  }
+  htsmsg_set_s32(e, "tmdb", 1);
+  enricher_cache_dirty = 1;
+}
+
+/* **************************************************************************
+ * Lookup (enricher_mutex must be held)
+ * *************************************************************************/
+
+static inline int
+enr_entry_flag ( htsmsg_t *e, const char *name )
+{
+  return htsmsg_get_s32_or_default(e, name, 0) != 0;
+}
+
+static inline int
+enr_tmdb_wanted ( enr_run_t *run, htsmsg_t *e )
+{
+  return run->tmdb && !enr_entry_flag(e, "tmdb") &&
+         (!htsmsg_get_str(e, "img") || !htsmsg_get_str(e, "fanart"));
+}
+
+/*
+ * Remote lookup, e is the current (incomplete) cache entry or NULL.
+ * Returns the new entry or NULL.
+ */
+static htsmsg_t *
+enr_lookup ( enr_run_t *run, const char *title, const char *key, htsmsg_t *e )
+{
+  if (run->tvdb) {
+    if (e == NULL || !enr_entry_flag(e, "tvdb")) {
+      if (run->tvdb_stop || (e = tvdb_search(run, title, key)) == NULL)
+        return NULL;
+    }
+  } else if (e == NULL) {
+    if (run->tmdb_stop)
+      return NULL;
+    e = htsmsg_create_map();
+    htsmsg_add_s64(e, "t", run->now);
+    htsmsg_add_s32(e, "found", 0);
+    e = htsmsg_set_msg(enricher_cache, key, e);
+  }
+  if (enr_tmdb_wanted(run, e) && !run->tmdb_stop && enricher_alive())
+    tmdb_search(run, title, key, e);
   return e;
 }
 
@@ -949,13 +1261,14 @@ static int
 tvdb_needed ( htsmsg_t *tags )
 {
   return htsmsg_get_map(tags, "icon") == NULL ||
+         epggrab_enricher_get_backdrop(tags) == NULL ||
          htsmsg_get_map(tags, "desc") == NULL ||
          htsmsg_get_map(tags, "date") == NULL ||
          htsmsg_get_map(tags, "category") == NULL;
 }
 
 /*
- * Inject the TVDB data into the programme (only the missing elements)
+ * Inject the cached data into the programme (only the missing elements)
  */
 static int
 tvdb_apply ( htsmsg_t *tags, htsmsg_t *e )
@@ -970,6 +1283,11 @@ tvdb_apply ( htsmsg_t *tags, htsmsg_t *e )
   if (htsmsg_get_map(tags, "icon") == NULL &&
       (s = htsmsg_get_str(e, "img")) != NULL) {
     enr_add_element(tags, "icon", NULL, "src", s);
+    n++;
+  }
+  if (epggrab_enricher_get_backdrop(tags) == NULL &&
+      (s = htsmsg_get_str(e, "fanart")) != NULL) {
+    enr_add_element(tags, "image", s, "type", "backdrop");
     n++;
   }
   if (htsmsg_get_map(tags, "desc") == NULL &&
@@ -997,7 +1315,7 @@ tvdb_enrich ( enr_run_t *run, htsmsg_t *tags )
 {
   const char *title;
   char key[ENR_KEY_MAX + 1];
-  htsmsg_t *e;
+  htsmsg_t *e, *n;
 
   if (!tvdb_needed(tags) ||
       (title = htsmsg_xml_get_cdata_str(tags, "title")) == NULL ||
@@ -1005,15 +1323,20 @@ tvdb_enrich ( enr_run_t *run, htsmsg_t *tags )
     return;
 
   e = htsmsg_get_map(enricher_cache, key);
-  if (e && htsmsg_get_s64_or_default(e, "t", 0) + run->ttl >= run->now) {
+  if (e && htsmsg_get_s64_or_default(e, "t", 0) + run->ttl < run->now)
+    e = NULL;
+  if (e && (!run->tvdb || enr_entry_flag(e, "tvdb")) &&
+      !enr_tmdb_wanted(run, e)) {
     run->tvdb_cached++;
   } else {
-    e = NULL;
-    if (run->tvdb_stop || run->tvdb_lookups >= run->max_lookups ||
-        !enricher_alive())
-      return;
-    run->tvdb_lookups++;
-    if ((e = tvdb_search(run, title, key)) == NULL)
+    /* an incomplete entry is still usable when the lookup fails */
+    if (run->tvdb_lookups < run->max_lookups && enricher_alive() &&
+        !(run->tvdb ? run->tvdb_stop : run->tmdb_stop)) {
+      run->tvdb_lookups++;
+      if ((n = enr_lookup(run, title, key, e)) != NULL)
+        e = n;
+    }
+    if (e == NULL)
       return;
   }
   if (tvdb_apply(tags, e))
@@ -1093,12 +1416,16 @@ enr_publish_stats ( enr_run_t *run, const char *modid, int64_t ms )
     tvh_strlcatf(buf, sizeof(buf), l, ", %d genres", run->genres_added);
   if (run->sxxexx)
     tvh_strlcatf(buf, sizeof(buf), l, ", %d SxxExx", run->sxxexx_added);
-  if (run->tvdb)
+  if (run->tvdb || run->tmdb)
     tvh_strlcatf(buf, sizeof(buf), l,
                  ", TVDB: %d enriched, %d lookups (%d found, %d not found, "
                  "%d errors), %d cached",
                  run->tvdb_applied, run->tvdb_lookups, run->tvdb_found,
                  run->tvdb_notfound, run->tvdb_errors, run->tvdb_cached);
+  if (run->tmdb)
+    tvh_strlcatf(buf, sizeof(buf), l,
+                 ", TMDB: %d lookups (%d found, %d errors)",
+                 run->tmdb_lookups, run->tmdb_found, run->tmdb_errors);
   tvh_strlcatf(buf, sizeof(buf), l, ", %"PRId64" ms", ms);
 
   tvhinfo(LS_EPGGRAB, "enricher: %s", buf);
@@ -1130,15 +1457,18 @@ epggrab_enricher_run ( const char *modid, htsmsg_t *tv )
   run.tvdb        = c->tvdb_enabled;
   run.api_key     = strdup(c->tvdb_api_key ?: "");
   run.pin         = strdup(c->tvdb_pin ?: "");
+  run.tmdb_key    = strdup(c->tmdb_api_key ?: "");
+  run.tmdb        = run.tvdb && run.tmdb_key[0];
   run.max_lookups = c->tvdb_max_lookups;
   run.ttl         = (time_t)MAX(c->tvdb_cache_ttl_days, 1) * 24 * 3600;
   tvh_mutex_unlock(&global_lock);
 
   if (run.tvdb && run.api_key[0] == '\0') {
-    tvhwarn(LS_EPGGRAB, "enricher: TheTVDB enabled but no API key configured");
+    if (!run.tmdb)
+      tvhwarn(LS_EPGGRAB, "enricher: TheTVDB enabled but no API key configured");
     run.tvdb = 0;
   }
-  if (!run.dvb_genre && !run.sxxexx && !run.tvdb)
+  if (!run.dvb_genre && !run.sxxexx && !run.tvdb && !run.tmdb)
     goto out;
 
   tm1 = getfastmonoclock();
@@ -1153,7 +1483,7 @@ epggrab_enricher_run ( const char *modid, htsmsg_t *tv )
     run.programmes++;
     if (run.sxxexx)
       run.sxxexx_added += enr_sxxexx(ptags);
-    if (run.tvdb)
+    if (run.tvdb || run.tmdb)
       tvdb_enrich(&run, ptags);
     if (run.dvb_genre) /* last - maps the TVDB genres, too */
       run.genres_added += enr_dvb_genre(ptags);
@@ -1169,6 +1499,7 @@ epggrab_enricher_run ( const char *modid, htsmsg_t *tv )
 out:
   free(run.api_key);
   free(run.pin);
+  free(run.tmdb_key);
 }
 
 /* **************************************************************************
@@ -1209,6 +1540,14 @@ const idclass_t epggrab_enricher_class = {
          .name   = N_("TheTVDB"),
          .number = 3,
       },
+      {
+         .name   = N_("TMDB"),
+         .number = 4,
+      },
+      {
+         .name   = N_("Recordings"),
+         .number = 5,
+      },
     {}
   },
   .ic_properties = (const property_t[]){
@@ -1241,8 +1580,9 @@ const idclass_t epggrab_enricher_class = {
       .id     = "tvdb_enabled",
       .name   = N_("Enable TheTVDB lookups"),
       .desc   = N_("Look up the programme titles on TheTVDB (API v4) "
-                   "and add the missing artwork, description, year and "
-                   "categories. The results are cached."),
+                   "and add the missing artwork (poster and widescreen "
+                   "fanart), description, year and categories. The "
+                   "results are cached."),
       .off    = offsetof(epggrab_enricher_conf_t, tvdb_enabled),
       .group  = 3,
     },
@@ -1296,6 +1636,31 @@ const idclass_t epggrab_enricher_class = {
       .opts   = PO_RDONLY | PO_NOSAVE,
       .group  = 3,
     },
+    {
+      .type   = PT_STR,
+      .id     = "tmdb_api_key",
+      .name   = N_("TMDB API key"),
+      .desc   = N_("Optional API key (or API read access token) for The "
+                   "Movie Database. When set and the lookups are enabled, "
+                   "the poster and fanart missing on TheTVDB (movies, "
+                   "specials) are searched there. This product uses the "
+                   "TMDB API but is not endorsed or certified by TMDB."),
+      .off    = offsetof(epggrab_enricher_conf_t, tmdb_api_key),
+      .opts   = PO_PASSWORD,
+      .group  = 4,
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "framegrab_enabled",
+      .name   = N_("Use a video frame when there is no artwork"),
+      .desc   = N_("When a recording finishes without a poster or fanart, "
+                   "extract one frame from the recorded video (about 6 "
+                   "minutes in) and use it instead. Requires the ffmpeg "
+                   "executable."),
+      .off    = offsetof(epggrab_enricher_conf_t, framegrab_enabled),
+      .def.i  = 1,
+      .group  = 5,
+    },
     {}
   }
 };
@@ -1313,6 +1678,7 @@ epggrab_enricher_init ( void )
 
   epggrab_enricher_conf.tvdb_max_lookups    = 100;
   epggrab_enricher_conf.tvdb_cache_ttl_days = 30;
+  epggrab_enricher_conf.framegrab_enabled   = 1;
 
   idclass_register(&epggrab_enricher_class);
 
@@ -1343,6 +1709,8 @@ epggrab_enricher_done ( void )
   free(c->tvdb_api_key);
   free(c->tvdb_pin);
   free(c->tvdb_last_stats);
+  free(c->tmdb_api_key);
+  c->tmdb_api_key    = NULL;
   c->tvdb_api_key    = NULL;
   c->tvdb_pin        = NULL;
   c->tvdb_last_stats = NULL;

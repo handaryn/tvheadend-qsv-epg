@@ -857,6 +857,7 @@ static void _epg_broadcast_destroy ( void *eo )
     free(eg);
   }
   free(ebc->image);
+  free(ebc->fanart);
   free(ebc->epnum.text);
   if (ebc->credits)     htsmsg_destroy(ebc->credits);
   if (ebc->credits_cached) lang_str_destroy(ebc->credits_cached);
@@ -992,6 +993,8 @@ int epg_broadcast_change_finish
     save |= epg_broadcast_set_rating_label(broadcast, 0, NULL);
   if (!(changes & EPG_CHANGED_IMAGE))
     save |= epg_broadcast_set_image(broadcast, NULL, NULL);
+  if (!(changes & EPG_CHANGED_FANART))
+    save |= epg_broadcast_set_fanart(broadcast, NULL, NULL);
   if (!(changes & EPG_CHANGED_GENRE))
     save |= epg_broadcast_set_genre(broadcast, NULL, NULL);
   if (!(changes & EPG_CHANGED_TITLE))
@@ -1055,6 +1058,7 @@ epg_broadcast_t *epg_broadcast_clone
     *save |= epg_broadcast_set_age_rating(ebc, src->age_rating, &changes);
     *save |= epg_broadcast_set_rating_label(ebc, src->rating_label, &changes);
     *save |= epg_broadcast_set_image(ebc, src->image, &changes);
+    *save |= epg_broadcast_set_fanart(ebc, src->fanart, &changes);
     *save |= epg_broadcast_set_genre(ebc, &src->genre, &changes);
     *save |= epg_broadcast_set_title(ebc, src->title, &changes);
     *save |= epg_broadcast_set_subtitle(ebc, src->subtitle, &changes);
@@ -1341,6 +1345,18 @@ int epg_broadcast_set_image
   return save;
 }
 
+/*
+ * Unlike the image, the (large) fanart is not prefetched to the image
+ * cache here - it is only fetched on demand (DVR entries).
+ */
+int epg_broadcast_set_fanart
+  ( epg_broadcast_t *b, const char *fanart, epg_changes_t *changed )
+{
+  if (!b) return 0;
+  return _epg_object_set_str(b, &b->fanart, fanart,
+                             changed, EPG_CHANGED_FANART);
+}
+
 int epg_broadcast_set_epnumber
   ( epg_broadcast_t *b, uint16_t number, epg_changes_t *changed )
 {
@@ -1589,6 +1605,8 @@ htsmsg_t *epg_broadcast_serialize ( epg_broadcast_t *broadcast )
     }
   if (broadcast->image)
     htsmsg_add_str(m, "img", broadcast->image);
+  if (broadcast->fanart)
+    htsmsg_add_str(m, "fanart", broadcast->fanart);
   if (broadcast->title)
     lang_str_serialize(broadcast->title, m, "tit");
   if (broadcast->subtitle)
@@ -1696,6 +1714,8 @@ epg_broadcast_t *epg_broadcast_deserialize
 
   if ((str = htsmsg_get_str(m, "img")))
     *save |= epg_broadcast_set_image(ebc, str, &changes);
+  if ((str = htsmsg_get_str(m, "fanart")))
+    *save |= epg_broadcast_set_fanart(ebc, str, &changes);
 
   if ((hm = htsmsg_get_list(m, "genre"))) {
     epg_genre_list_t *egl = calloc(1, sizeof(epg_genre_list_t));

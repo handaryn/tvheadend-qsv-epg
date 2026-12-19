@@ -1207,6 +1207,8 @@ dvr_entry_create_from_htsmsg(htsmsg_t *conf, epg_broadcast_t *e)
       htsmsg_add_str(conf, "uri", e->episodelink->uri);
     if (e->image)
       htsmsg_add_str(conf, "image", e->image);
+    if (e->fanart)
+      htsmsg_add_str(conf, "fanart_image", e->fanart);
     genre = LIST_FIRST(&e->genre);
     if (genre)
       htsmsg_add_u32(conf, "content_type", genre->code / 16);
@@ -2185,6 +2187,8 @@ dvr_entry_destroy(dvr_entry_t *de, int delconf)
 
   if (delconf)
     hts_settings_remove("dvr/log/%s", idnode_uuid_as_str(&de->de_id, ubuf));
+  if (delconf)
+    dvr_framegrab_remove(de);
 
   htsp_dvr_entry_delete(de);
 
@@ -2398,10 +2402,11 @@ dvr_timer_remove_files(void *aux)
 #define DVR_UPDATED_PLAYCOUNT    (1<<19)
 #define DVR_UPDATED_AGE_RATING   (1<<20)
 #define DVR_UPDATED_COMMENT      (1<<21)
+#define DVR_UPDATED_ARTWORK      (1<<22)
 
 static char *dvr_updated_str(char *buf, size_t buflen, int flags)
 {
-  static const char *x = "ecoOsStumdpgrviBECPaAM";
+  static const char *x = "ecoOsStumdpgrviBECPaAMI";
   const char *p = x;
   char *w = buf, *end = buf + buflen;
 
@@ -2413,6 +2418,31 @@ static char *dvr_updated_str(char *buf, size_t buflen, int flags)
   else
     *w ='\0';
   return buf;
+}
+
+/*
+ * Copy the EPG artwork to the entry. The already assigned artwork (which
+ * might come from the user or from an external script) is kept unless
+ * replace is set.
+ */
+static int
+dvr_entry_inherit_artwork(dvr_entry_t *de, const epg_broadcast_t *e, int replace)
+{
+  int save = 0;
+
+  if (e == NULL)
+    return 0;
+  if (!strempty(e->image) && (replace || strempty(de->de_image)) &&
+      strcmp(de->de_image ?: "", e->image)) {
+    tvh_str_set(&de->de_image, e->image);
+    save = 1;
+  }
+  if (!strempty(e->fanart) && (replace || strempty(de->de_fanart_image)) &&
+      strcmp(de->de_fanart_image ?: "", e->fanart)) {
+    tvh_str_set(&de->de_fanart_image, e->fanart);
+    save = 1;
+  }
+  return save;
 }
 
 int
@@ -2625,6 +2655,10 @@ static dvr_entry_t *_dvr_entry_update
       save |= DVR_UPDATED_GENRE;
     }
   }
+
+  /* Artwork (a changed title means another programme - replace it) */
+  if (dvr_entry_inherit_artwork(de, e, (save & DVR_UPDATED_TITLE) != 0))
+    save |= DVR_UPDATED_ARTWORK;
 
   /* Broadcast */
   if (e && (de->de_bcast != e)) {
@@ -2939,6 +2973,14 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
 
   if (dvr_entry_rerecord(de))
     return;
+
+  if (de->de_sched_state == DVR_COMPLETED) {
+    /* the EPG might have been enriched while recording */
+    int changed = dvr_entry_inherit_artwork(de, de->de_bcast, 0);
+    dvr_framegrab_enqueue(de);
+    if (changed)
+      dvr_entry_changed(de);
+  }
 
   if (saveconf)
     idnode_changed(&de->de_id);
@@ -4029,7 +4071,11 @@ dvr_entry_get_image(const dvr_entry_t *de)
 const char *
 dvr_entry_get_fanart_image(const dvr_entry_t *de)
 {
-  return de->de_fanart_image;
+  if (de && !strempty(de->de_fanart_image))
+    return de->de_fanart_image;
+  if (de && de->de_bcast)
+    return de->de_bcast->fanart;
+  return NULL;
 }
 
 static const void *
