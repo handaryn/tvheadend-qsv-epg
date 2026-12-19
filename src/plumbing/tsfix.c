@@ -31,6 +31,15 @@
 #define BACKLOG_MAX_PACKETS 10000
 #define BACKLOG_MAX_SIZE    (32*1024*1024)
 
+/*
+ * Time base changes (restarted source). Smaller gaps are passed, because they
+ * are usually real (lost signal).
+ */
+#define TIMEBASE_BACK_LIMIT (1*90000)
+#define TIMEBASE_OVERLAP    (90000/5)  /* repeated data (reconnected source) */
+#define TIMEBASE_FWD_LIMIT  (30*90000)
+#define TIMEBASE_NEAR       (10*90000)
+
 LIST_HEAD(tfstream_list, tfstream);
 
 /**
@@ -50,7 +59,9 @@ typedef struct tfstream {
   int tfs_bad_dts;
   int64_t tfs_local_ref;
   int64_t tfs_last_dts_norm;
-  int64_t tfs_dts_epoch;
+  int64_t tfs_last_dts_adj;     /* input DTS with tfs_adj for tfs_last_dts_norm */
+  int64_t tfs_adj;              /* time base adjustment for the input DTS */
+  int tfs_resync;               /* drop packets until DTS is increased */
 
   int64_t tfs_last_dts_in;
 
@@ -74,6 +85,8 @@ typedef struct tsfix {
   int tf_wait_for_video;
   int64_t tf_tsref;
   int64_t tf_start_time;
+  int64_t tf_adj;               /* time base adjustment (shared) */
+  int64_t tf_adj_prev;
   int64_t dts_offset;
   int dts_offset_apply;
 
@@ -148,6 +161,16 @@ tsfix_ts_diff(int64_t ts1, int64_t ts2)
 }
 
 /**
+ * Signed difference, the 33-bit wrap is handled
+ */
+static inline int64_t
+tsfix_ts_sdiff(int64_t from, int64_t to)
+{
+  int64_t r = (to - from) & PTS_MASK;
+  return r > PTS_MASK / 2 ? r - (PTS_MASK + 1) : r;
+}
+
+/**
  *
  */
 static void
@@ -193,7 +216,6 @@ tsfix_add_stream(tsfix_t *tf, int index, streaming_component_type_t type)
   tfs->tfs_local_ref = PTS_UNSET;
   tfs->tfs_last_dts_norm = PTS_UNSET;
   tfs->tfs_last_dts_in = PTS_UNSET;
-  tfs->tfs_dts_epoch = 0;
   tfs->tfs_seen = 0;
 
   LIST_INSERT_HEAD(&tf->tf_streams, tfs, tfs_link);
@@ -225,6 +247,7 @@ tsfix_start(tsfix_t *tf, streaming_start_t *ss)
   TAILQ_INIT(&tf->tf_backlog);
 
   tf->tf_tsref = PTS_UNSET;
+  tf->tf_adj = tf->tf_adj_prev = 0;
   tf->tf_hasvideo = hasvideo;
   tf->tf_wait_for_video = vwait;
 }
@@ -255,12 +278,70 @@ tsfix_packet_drop(tfstream_t *tfs, th_pkt_t *pkt, const char *reason)
 }
 
 /**
+ * Last normalized DTS from all audio and video streams
+ */
+static int64_t
+tsfix_clock(tsfix_t *tf)
+{
+  tfstream_t *tfs;
+  int64_t r = PTS_UNSET; /* the lowest value */
+
+  LIST_FOREACH(tfs, &tf->tf_streams, tfs_link)
+    if ((tfs->tfs_audio || tfs->tfs_video) && tfs->tfs_last_dts_norm > r)
+      r = tfs->tfs_last_dts_norm;
+  return r;
+}
+
+/**
+ * Normalized DTS for the given time base adjustment
+ */
+static inline int64_t
+tsfix_adj_dts(tfstream_t *tfs, int64_t dts, int64_t adj)
+{
+  return tfs->tfs_last_dts_norm + tsfix_ts_sdiff(tfs->tfs_last_dts_adj, dts + adj);
+}
+
+/**
+ * The input timestamps jumped. The source was probably restarted with
+ * a different time base. Continue from the last delivered timestamp and use
+ * the same adjustment for all streams to keep them synchronized.
+ */
+static int64_t
+tsfix_timebase_change(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int64_t dts)
+{
+  int64_t clock = tsfix_clock(tf), adj = tf->tf_adj, ndts;
+
+  ndts = tsfix_adj_dts(tfs, dts, adj);
+  if (llabs(ndts - clock) > TIMEBASE_NEAR) {
+    /* only a wrong timestamp before? return to the previous time base */
+    adj = tf->tf_adj_prev;
+    ndts = tsfix_adj_dts(tfs, dts, adj);
+    if (llabs(ndts - clock) > TIMEBASE_NEAR) {
+      ndts = clock + 1;
+      if (pkt->pkt_duration > 0 && pkt->pkt_duration < 90000)
+        ndts = clock + pkt->pkt_duration;
+      adj = (tfs->tfs_last_dts_adj + (ndts - tfs->tfs_last_dts_norm) - dts) & PTS_MASK;
+      tvhwarn(LS_TSFIX, "transport stream %s, time base changed (%"PRId64"), "
+                        "continuing from DTS %"PRId64,
+              streaming_component_type2txt(tfs->tfs_type),
+              tsfix_adj_dts(tfs, dts, tfs->tfs_adj) - tfs->tfs_last_dts_norm,
+              ndts);
+    }
+    tf->tf_adj_prev = tf->tf_adj;
+    tf->tf_adj = adj;
+  }
+  tfs->tfs_adj = adj;
+  tfs->tfs_resync = 1;
+  return ndts;
+}
+
+/**
  *
  */
 static void
 normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
 {
-  int64_t ref, dts, odts, opts, d;
+  int64_t ref, dts, idts, odts, opts, d;
 
   if(tf->tf_tsref == PTS_UNSET) {
     if (backlog) {
@@ -286,12 +367,13 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
   pkt->pkt_dts &= PTS_MASK;
 
   /* Subtract the transport wide start offset */
+  idts = pkt->pkt_dts;
   if (tf->dts_offset_apply)
-    dts = pts_diff(ref, pkt->pkt_dts + tf->dts_offset);
-  else
-    dts = pts_diff(ref, pkt->pkt_dts);
+    idts += tf->dts_offset;
 
   if (tfs->tfs_last_dts_norm == PTS_UNSET) {
+    tfs->tfs_adj = tf->tf_adj;
+    dts = pts_diff(ref, idts + tfs->tfs_adj);
     if (dts < 0 || pkt->pkt_err) {
       /* Early packet with negative time stamp, drop those */
       tsfix_packet_drop(tfs, pkt, "negative/error");
@@ -299,45 +381,61 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
     }
   } else {
     const int64_t nlimit =      -1; /* allow negative values - rounding errors? */
-    int64_t low          =   90000; /* one second */
-    int64_t upper        = 2*90000; /* two seconds */
-    d = dts + tfs->tfs_dts_epoch - tfs->tfs_last_dts_norm;
+    int64_t limit        =   90000; /* one second */
+
+    if (!tfs->tfs_audio && !tfs->tfs_video && tfs->tfs_adj != tf->tf_adj) {
+      /* follow the audio and video streams */
+      d = tsfix_clock(tf);
+      if (llabs(tsfix_adj_dts(tfs, idts, tf->tf_adj) - d) <
+          llabs(tsfix_adj_dts(tfs, idts, tfs->tfs_adj) - d))
+        tfs->tfs_adj = tf->tf_adj;
+    }
+
+    dts = tsfix_adj_dts(tfs, idts, tfs->tfs_adj);
+    d = dts - tfs->tfs_last_dts_norm;
 
     if (tfs->tfs_subtitle) {
       /*
        * special conditions for subtitles, because they may be broadcasted
        * with large time gaps
        */
-      low   = PTS_MASK / 2; /* more than 13 hours */
-      upper = low - 1;
+      limit = PTS_MASK / 2; /* more than 13 hours */
     }
 
-    if (d < nlimit || d > low) {
-      if (d < -PTS_MASK || d > -PTS_MASK + upper) {
-        if (pkt->pkt_err) {
-          tsfix_packet_drop(tfs, pkt, "possible wrong discontinuity");
-          return;
-        }
-	tfs->tfs_bad_dts++;
+    if (d < nlimit || d > limit) {
+      if (pkt->pkt_err) {
+        tsfix_packet_drop(tfs, pkt, "possible wrong discontinuity");
+        return;
+      }
+      if ((tfs->tfs_audio || tfs->tfs_video) && !tf->dts_offset_apply &&
+          (d < -TIMEBASE_BACK_LIMIT || d > TIMEBASE_FWD_LIMIT)) {
+        dts = tsfix_timebase_change(tf, tfs, pkt, idts);
+      } else if (!tfs->tfs_resync) {
+        tfs->tfs_bad_dts++;
         if (tfs->tfs_bad_dts < 5) {
-	  tvhwarn(LS_TSFIX,
-		   "transport stream %s, DTS discontinuity. "
-		   "DTS = %" PRId64 ", last = %" PRId64,
-		   streaming_component_type2txt(tfs->tfs_type),
-		   dts, tfs->tfs_last_dts_norm);
-	}
-      } else {
-	/* DTS wrapped, increase upper bits */
-	tfs->tfs_dts_epoch += PTS_MASK + 1;
-	tfs->tfs_bad_dts = 0;
+          tvhwarn(LS_TSFIX,
+                  "transport stream %s, DTS discontinuity. "
+                  "DTS = %" PRId64 ", last = %" PRId64,
+                  streaming_component_type2txt(tfs->tfs_type),
+                  dts, tfs->tfs_last_dts_norm);
+        }
+        if ((tfs->tfs_audio || tfs->tfs_video) && d < -TIMEBASE_OVERLAP)
+          tfs->tfs_resync = 1;
       }
     } else {
       tfs->tfs_bad_dts = 0;
     }
+    if (tfs->tfs_resync) {
+      if (dts < tfs->tfs_last_dts_norm) {
+        tsfix_packet_drop(tfs, pkt, "time base overlap");
+        return;
+      }
+      tfs->tfs_resync = 0;
+    }
   }
 
-  dts += tfs->tfs_dts_epoch;
   tfs->tfs_last_dts_norm = dts;
+  tfs->tfs_last_dts_adj = (idts + tfs->tfs_adj) & PTS_MASK;
 
   if(pkt->pkt_pts != PTS_UNSET) {
     /* Compute delta between PTS and DTS (and watch out for 33 bit wrap) */
@@ -363,9 +461,9 @@ deliver:
   if (tvhtrace_enabled()) {
     char _odts[22], _opts[22];
     pkt_trace(LS_TSFIX, pkt,
-              "deliver odts %s opts %s ref %"PRId64" epoch %"PRId64,
+              "deliver odts %s opts %s ref %"PRId64" adj %"PRId64,
               pts_to_string(odts, _odts), pts_to_string(opts, _opts),
-              ref, tfs->tfs_dts_epoch);
+              ref, tfs->tfs_adj);
   }
 
   streaming_message_t *sm = streaming_msg_create_pkt(pkt);
@@ -391,17 +489,24 @@ static int
 tsfix_update_ref(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 {
   tfstream_t *tfs2;
-  int64_t diff;
+  int64_t diff, dts;
 
   if (pkt->pkt_err)
     return REF_ERROR;
 
+  /* tf_tsref is in the adjusted time base */
+  dts = (pkt->pkt_dts + tf->tf_adj) & PTS_MASK;
+
   if (tfs->tfs_audio) {
-    diff = tsfix_ts_diff(tf->tf_tsref, pkt->pkt_dts);
-    if (diff > 3 * 90000) {
+    /*
+     * A separate reference breaks the audio / video synchronization, use it
+     * only when the time base is really different.
+     */
+    diff = tsfix_ts_diff(tf->tf_tsref, dts);
+    if (diff > TIMEBASE_NEAR) {
       tvhwarn(LS_TSFIX, "The timediff for %s is big (%"PRId64"), using current dts",
               streaming_component_type2txt(tfs->tfs_type), diff);
-      tfs->tfs_local_ref = pkt->pkt_dts;
+      tfs->tfs_local_ref = dts;
     } else {
       tfs->tfs_local_ref = tf->tf_tsref;
     }
@@ -423,10 +528,10 @@ tsfix_update_ref(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     if (tfs2 == NULL)
       return REF_DROP;
   } else if (tfs->tfs_type == SCT_TELETEXT) {
-    diff = tsfix_ts_diff(tf->tf_tsref, pkt->pkt_dts);
+    diff = tsfix_ts_diff(tf->tf_tsref, dts);
     if (diff > 2 * 90000) {
       tvhwarn(LS_TSFIX, "The timediff for TELETEXT is big (%"PRId64"), using current dts", diff);
-      tfs->tfs_local_ref = pkt->pkt_dts;
+      tfs->tfs_local_ref = dts;
     } else {
       tfs->tfs_local_ref = tf->tf_tsref;
     }
@@ -442,11 +547,21 @@ tsfix_backlog(tsfix_t *tf)
 {
   th_pkt_t *pkt;
   tfstream_t *tfs;
+  int64_t d;
   int r;
 
   while((pkt = tsfix_backlog_get(tf)) != NULL) {
     tfs = tfs_find(tf, pkt);
     if (txfix_need_to_update_ref(tf, tfs, pkt)) {
+      /*
+       * A long GOP - the audio before the reference is not usable. Do not set
+       * the audio reference from this packet (wrong audio / video sync).
+       */
+      d = tsfix_ts_sdiff(tf->tf_tsref, pkt->pkt_dts);
+      if (tfs->tfs_audio && d < 0 && d > -60 * 90000) {
+        tsfix_packet_drop(tfs, pkt, "before reference");
+        continue;
+      }
       r = tsfix_update_ref(tf, tfs, pkt);
       if (r != REF_OK) {
         tsfix_packet_drop(tfs, pkt, r == REF_ERROR ? "bckle" : "bckld");
