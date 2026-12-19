@@ -488,6 +488,16 @@ iptv_input_display_name ( mpegts_input_t *mi, char *buf, size_t len )
   snprintf(buf, len, "IPTV #%d", iptv_input_thread_number((iptv_input_t *)mi));
 }
 
+/* buffer limit in us, zero = unlimited */
+static inline int64_t
+iptv_input_buffer_limit ( iptv_mux_t *im )
+{
+  int64_t limit = im->mm_iptv_buffer_limit;
+  if (!limit)
+    limit = im->im_handler->buffer_limit;
+  return limit == UINT32_MAX ? 0 : limit * 1000LL;
+}
+
 static inline int
 iptv_input_pause_check ( iptv_mux_t *im )
 {
@@ -495,12 +505,9 @@ iptv_input_pause_check ( iptv_mux_t *im )
 
   if ((old = im->im_pcr) == PTS_UNSET)
     return 0;
-  limit = im->mm_iptv_buffer_limit;
-  if (!limit)
-    limit = im->im_handler->buffer_limit;
-  if (limit == UINT32_MAX)
+  limit = iptv_input_buffer_limit(im);
+  if (limit == 0)
     return 0;
-  limit *= 1000;
   s64 = getfastmonoclock() - im->im_pcr_start;
   im->im_pcr_start += s64;
   im->im_pcr += (((s64 / 10LL) * 9LL) + 4LL) / 10LL;
@@ -664,8 +671,15 @@ iptv_input_recv_packets ( iptv_mux_t *im, ssize_t len )
                    pcr.pcr_first, pcr.pcr_last, im->im_pcr_start, im->im_pcr_end);
         }
       } else {
-        s64 = pts_diff(im->im_pcr, pcr.pcr_last);
-        if (s64 != PTS_UNSET) {
+        s64 = (pcr.pcr_last - im->im_pcr) & PTS_MASK;
+        if (s64 > PTS_MASK / 2)
+          s64 -= PTS_MASK + 1;
+        if (llabs(s64) > (iptv_input_buffer_limit(im) * 9LL) / 100LL + 60 * 90000LL) {
+          /* PCR discontinuity, do not pause the input until this time elapses */
+          tvhdebug(LS_IPTV_PCR, "discontinuity %"PRId64" -> %"PRId64, im->im_pcr, pcr.pcr_last);
+          im->im_pcr = pcr.pcr_last;
+          im->im_pcr_start = im->im_pcr_end = getfastmonoclock();
+        } else {
           im->im_pcr_end = im->im_pcr_start + ((s64 * 100LL) + 50LL) / 9LL;
           tvhtrace(LS_IPTV_PCR, "last %"PRId64", time end %"PRId64, pcr.pcr_last, im->im_pcr_end);
         }
