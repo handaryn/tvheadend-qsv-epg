@@ -592,6 +592,9 @@ vaapi_decode_setup_context(AVCodecContext *avctx)
 {
     TVHContext *ctx = avctx->opaque;
 
+    /* get_format is called again when the stream parameters are changed,
+       release the previous context (with 32 surfaces) */
+    tvhva_context_destroy(ctx->hw_accel_ictx);
     if (!(ctx->hw_accel_ictx =
           tvhva_context_create("decode", avctx, VAEntrypointVLD))) {
         return -1;

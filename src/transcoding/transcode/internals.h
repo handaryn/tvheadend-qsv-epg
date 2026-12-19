@@ -155,6 +155,8 @@ struct tvh_context {
     AVFilterContext *oavfltctx;
     th_pkt_t *src_pkt;
     int require_meta;
+    int encoder_failed; // the encoder (not the stream handling) failed
+    int encoder_errors; // consecutive encoder failures
     int64_t pts;
     // only for audio
     int64_t duration;

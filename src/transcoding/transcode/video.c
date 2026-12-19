@@ -453,8 +453,12 @@ static void
 tvh_video_context_close(TVHContext *self)
 {
 #if ENABLE_HWACCELS
-    hwaccels_encode_close_context(self->oavctx);
-    hwaccels_decode_close_context(self->iavctx);
+    if (self->oavctx) {
+        hwaccels_encode_close_context(self->oavctx);
+    }
+    if (self->iavctx) {
+        hwaccels_decode_close_context(self->iavctx);
+    }
 #endif
 }
 

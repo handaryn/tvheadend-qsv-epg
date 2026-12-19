@@ -100,6 +100,18 @@ tvh_transcoder_handle(TVHTranscoder *self, th_pkt_t *pkt)
 }
 
 
+static void
+tvh_transcoder_free_streams(TVHTranscoder *self)
+{
+    TVHStream *stream = NULL;
+
+    while ((stream = SLIST_FIRST(&self->streams))) {
+        SLIST_REMOVE_HEAD(&self->streams, link);
+        tvh_stream_destroy(stream);
+    }
+}
+
+
 static tvh_ss_t *
 tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
 {
@@ -116,6 +128,9 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
     int audio_pindex[3] = { -1, -1, -1 };
     int subtitle_index = -1;
     enum AVMediaType media_type;
+
+    /* the service might be restarted without a stop */
+    tvh_transcoder_free_streams(self);
 
     aprofile = _audio_profile(self->profiles[AVMEDIA_TYPE_AUDIO]);
 
@@ -282,6 +297,9 @@ tvh_transcoder_stream(void *opaque, tvh_sm_t *msg)
             break;
         case SMT_STOP:
             tvh_transcoder_stop(self, 1);
+            /* the next start creates new streams (decoders, encoders,
+               filters and hw frame pools), do not collect the old ones */
+            tvh_transcoder_free_streams(self);
             /* !!! FALLTHROUGH !!! */
         default:
             streaming_target_deliver2(self->output, msg);
@@ -376,17 +394,12 @@ tvh_transcoder_create(tvh_st_t *output,
 void
 tvh_transcoder_destroy(TVHTranscoder *self)
 {
-    TVHStream *stream = NULL;
     int i;
 
     if (self) {
         tvh_transcoder_stop(self, 0);
         self->output = NULL;
-        while (!SLIST_EMPTY(&self->streams)) {
-            stream = SLIST_FIRST(&self->streams);
-            SLIST_REMOVE_HEAD(&self->streams, link);
-            tvh_stream_destroy(stream);
-        }
+        tvh_transcoder_free_streams(self);
         for (i = 0; i < AVMEDIA_TYPE_NB; i++)
           free(self->src_codecs[i]);
         free(self);

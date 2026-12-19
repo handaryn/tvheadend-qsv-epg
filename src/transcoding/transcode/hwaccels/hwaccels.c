@@ -122,15 +122,11 @@ hwaccels_decode_close_context(AVCodecContext *avctx)
     TVHContext *ctx = avctx->opaque;
 
     if (ctx->hw_accel_ictx) {
-        switch (avctx->pix_fmt) {
+        /* do not check avctx->pix_fmt, the decoder might have switched to
+           software decoding in the meantime (only VAAPI sets the context) */
 #if ENABLE_VAAPI
-            case AV_PIX_FMT_VAAPI:
-                vaapi_decode_close_context(avctx);
-                break;
+        vaapi_decode_close_context(avctx);
 #endif
-            default:
-                break;
-        }
         ctx->hw_accel_ictx = NULL;
     }
 }

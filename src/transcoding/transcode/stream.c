@@ -124,6 +124,9 @@ tvh_stream_stop(TVHStream *self, int flush)
     if (self->index >= 0) {
         if (self->context) {
             tvh_context_close(self->context, flush);
+            /* a stopped stream is never restarted */
+            tvh_context_destroy(self->context);
+            self->context = NULL;
         }
         self->index = -1;
     }

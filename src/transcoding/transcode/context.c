@@ -26,6 +26,9 @@
 #define TVH_BUFFERSRC_FLAGS AV_BUFFERSRC_FLAG_PUSH | AV_BUFFERSRC_FLAG_KEEP_REF
 #define TVH_BUFFERSINK_FLAGS AV_BUFFERSINK_FLAG_NO_REQUEST
 
+/* consecutive encoder failures (without any output) */
+#define TVH_ENCODER_MAX_ERRORS 3
+
 
 /* TVHContextType =========================================================== */
 
@@ -318,11 +321,30 @@ tvh_context_receive_packet(TVHContext *self)
     avpkt.pos = -1;
 
     while ((ret = avcodec_receive_packet(self->oavctx, &avpkt)) != AVERROR(EAGAIN)) {
-        if (ret || (ret = tvh_context_ship(self, &avpkt))) {
+        if (ret) {
+            if (ret != AVERROR_EOF) {
+                self->encoder_failed = 1;
+            }
+            break;
+        }
+        self->encoder_errors = 0;
+        if ((ret = tvh_context_ship(self, &avpkt))) {
             break;
         }
     }
     return (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) ? 0 : ret;
+}
+
+
+static int
+tvh_context_send_frame(TVHContext *self, AVFrame *avframe)
+{
+    int ret = avcodec_send_frame(self->oavctx, avframe);
+
+    if (ret && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
+        self->encoder_failed = 1;
+    }
+    return ret;
 }
 
 
@@ -332,7 +354,7 @@ tvh_context_encode_frame(TVHContext *self, AVFrame *avframe)
     int ret = -1;
 
     if (!(ret = avframe ? _context_encode(self, avframe) : 0)) {
-        while ((ret = avcodec_send_frame(self->oavctx, avframe)) == AVERROR(EAGAIN)) {
+        while ((ret = tvh_context_send_frame(self, avframe)) == AVERROR(EAGAIN)) {
             if ((ret = tvh_context_receive_packet(self))) {
                 break;
             }
@@ -369,6 +391,41 @@ tvh_context_push_frame(TVHContext *self, AVFrame *avframe)
 }
 
 
+/* Replace a failed video encoder. The encoder (and the filter graph) is opened
+   again for the next frame.
+
+   Never feed a failed encoder: the hw encoders do not recover on their own and
+   the next call may hang. For example, the QSV encoder in libavcodec ignores
+   the failed (GPU hang, device lost) sync operation, reports it only as
+   AVERROR_INVALIDDATA (Invalid FrameType:0) and leaks the output packet. Then it
+   waits without any timeout while the device is busy. */
+static int
+tvh_context_reset_encoder(TVHContext *self, int err)
+{
+    const AVCodec *codec = self->oavctx->codec;
+
+    self->encoder_failed = 0;
+    if (++self->encoder_errors > TVH_ENCODER_MAX_ERRORS) {
+        tvh_context_log(self, LOG_ERR, "encoder failed repeatedly (%s), "
+                        "stopping the stream", av_err2str(err));
+        return AVERROR_EXTERNAL;
+    }
+    tvh_context_log(self, LOG_ERR, "encoder failed (%s), restarting it",
+                    av_err2str(err));
+
+    av_frame_unref(self->oavframe);
+    avfilter_graph_free(&self->avfltgraph); // frees filter contexts
+    self->iavfltctx = NULL;
+    self->oavfltctx = NULL;
+    avcodec_free_context(&self->oavctx);
+    av_buffer_unref(&self->hw_device_octx);
+    if (!(self->oavctx = tvh_context_alloc_avctx(self, codec))) {
+        return AVERROR(ENOMEM);
+    }
+    return 0;
+}
+
+
 static int
 tvh_context_encode(TVHContext *self, AVFrame *avframe)
 {
@@ -383,6 +440,9 @@ tvh_context_encode(TVHContext *self, AVFrame *avframe)
                 break;
             }
         }
+    }
+    if (self->encoder_failed && self->type->media_type == AVMEDIA_TYPE_VIDEO) {
+        ret = tvh_context_reset_encoder(self, ret);
     }
     if ((ret = (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) ? 0 : ret)) {
         av_frame_unref(avframe);
@@ -483,7 +543,7 @@ tvh_context_close(TVHContext *self, int flush)
     if (flush) {
         tvh_context_flush(self);
     }
-    if (self->type->close) {
+    if (self->type && self->type->close) {
         self->type->close(self);
     }
 }
@@ -668,7 +728,7 @@ tvh_context_handle(TVHContext *self, th_pkt_t *pkt)
             if ((ret = av_packet_from_data(&avpkt, data, size))) { // takes ownership of data
                 tvh_context_log(self, LOG_ERR,
                                 "failed to allocate AVPacket buffer");
-                av_freep(data);
+                av_free(data);
             }
             else {
                 if (!self->input_gh && pkt->pkt_meta) {
