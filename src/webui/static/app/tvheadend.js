@@ -1110,6 +1110,7 @@ function accessUpdate(o) {
         if (tvheadend.capabilities.indexOf('tvadapters') !== -1)
             tvheadend.tvadapters(dvbin);
         tvheadend.networks(dvbin);
+        tvheadend.m3umanager(dvbin);
         tvheadend.muxes(dvbin);
         tvheadend.services(dvbin);
         tvheadend.mux_sched(dvbin);
