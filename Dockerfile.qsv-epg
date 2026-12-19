@@ -44,7 +44,34 @@ RUN git config --global --add safe.directory /src && \
     make DESTDIR=/tvheadend install
 
 # ==============================================================================
-# Stage 2: Runtime Image with Official Intel Arc oneVPL GPU Runtime (libmfx-gen1.2)
+# Stage 2: Build Comskip (commercial detection for the Comskip tab)
+#
+# Pinned upstream commit: the Ubuntu 24.04 package is a snapshot from January
+# 2023 without the later crash and FFmpeg 6 frame timing fixes. It is linked to
+# the FFmpeg libraries of the distribution, which the runtime image has anyway.
+# ==============================================================================
+FROM ubuntu:24.04 AS comskip-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG COMSKIP_COMMIT=9d10ec8e126b207e1eed3ddea550c6add48c4241
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    autoconf automake build-essential ca-certificates git libtool pkg-config \
+    libargtable2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /comskip
+RUN git init -q . && \
+    git fetch -q --depth 1 https://github.com/erikkaashoek/Comskip.git "${COMSKIP_COMMIT}" && \
+    git checkout -q FETCH_HEAD && \
+    ./autogen.sh && \
+    ./configure --prefix=/usr/local --disable-gui && \
+    make -j$(nproc) && \
+    install -D -s -m 0755 comskip /out/usr/local/bin/comskip && \
+    install -D -m 0644 LICENSE /out/usr/local/share/doc/comskip/LICENSE
+
+# ==============================================================================
+# Stage 3: Runtime Image with Official Intel Arc oneVPL GPU Runtime (libmfx-gen1.2)
 # ==============================================================================
 FROM ubuntu:24.04
 
@@ -57,11 +84,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl ffmpeg mkvtoolnix python3 python3-pip python3-requests \
     intel-media-va-driver-non-free libmfx-gen1.2 libvpl2 libva2 libva-drm2 vainfo \
     libavahi-client3 libdbus-1-3 libdvbcsa1 libhdhomerun5 libssl3 liburiparser1 \
-    libpcre2-8-0 libpcre3 zlib1g && \
+    libpcre2-8-0 libpcre3 zlib1g libargtable2-0 tzdata && \
     pip3 install --break-system-packages --no-cache-dir streamlink yt-dlp && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /tvheadend/usr/local /usr/local
+COPY --from=comskip-builder /out/usr/local /usr/local
+
+# Fail the build (not the first recording) when a shared library is missing
+RUN ! ldd /usr/local/bin/comskip | grep 'not found'
 
 VOLUME ["/config", "/recordings"]
 ENTRYPOINT ["/usr/local/bin/tvheadend", "-c", "/config"]
