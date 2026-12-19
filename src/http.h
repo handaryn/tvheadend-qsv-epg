@@ -477,6 +477,7 @@ int http_client_simple( http_client_t *hc, const url_t *url);
 int http_client_clear_state( http_client_t *hc );
 int http_client_run( http_client_t *hc );
 void http_client_ssl_peer_verify( http_client_t *hc, int verify );
+void http_client_pause( http_client_t *hc );
 void http_client_unpause( http_client_t *hc );
 
 /*
