@@ -22,6 +22,7 @@
 #include "tcp.h"
 #include "config.h"
 
+#include <ctype.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -228,9 +229,26 @@ http_client_poll_dir ( http_client_t *hc, int in, int out )
   errno = EAGAIN;
 }
 
+/*
+ * Stop reading from the socket, may be called from the data callback
+ */
+void
+http_client_pause( http_client_t *hc )
+{
+  tvh_mutex_lock(&hc->hc_mutex);
+  hc->hc_pause = 1;
+  tvh_mutex_unlock(&hc->hc_mutex);
+}
+
+/*
+ * The mutex is required - the client thread is woken up as soon as the socket
+ * is added to the poll. It might pause the input again and save the events
+ * before they are set here. The input would be never resumed in this case.
+ */
 void
 http_client_unpause( http_client_t *hc )
 {
+  tvh_mutex_lock(&hc->hc_mutex);
   if (hc->hc_pause) {
     int pevents_pause = hc->hc_pevents_pause;
     tvhtrace(LS_HTTPC, "%04X: resuming input", shortid(hc));
@@ -239,6 +257,7 @@ http_client_unpause( http_client_t *hc )
     http_client_poll_dir(hc, pevents_pause & TVHPOLL_IN,
             pevents_pause & TVHPOLL_OUT);
   }
+  tvh_mutex_unlock(&hc->hc_mutex);
 }
 
 static void
@@ -831,7 +850,7 @@ http_client_data_chunked( http_client_t *hc, char *buf, size_t len, int *end )
       buf += l;
       len -= l;
       if (hc->hc_chunk_pos >= hc->hc_chunk_size) {
-        if (s[hc->hc_chunk_size - 2] != '\r' &&
+        if (s[hc->hc_chunk_size - 2] != '\r' ||
             s[hc->hc_chunk_size - 1] != '\n')
           return -EIO;
         res = http_client_data_copy(hc, hc->hc_chunk, hc->hc_chunk_size - 2);
@@ -841,65 +860,55 @@ http_client_data_chunked( http_client_t *hc, char *buf, size_t len, int *end )
       }
       continue;
     }
-    l = 0;
-    if (hc->hc_chunk_csize) {
-      s = hc->hc_chunk;
-      if (buf[0] == '\n' && s[hc->hc_chunk_csize-1] == '\r')
-        l = 1;
-      else if (len > 1 && buf[0] == '\r' && buf[1] == '\n')
-        l = 2;
-    } else {
-      d = strstr(s = buf, "\r\n");
-      if (d) {
-        *d = '\0';
-        l = (d + 2) - s;
-      }
+    /*
+     * The chunk-size or trailer line. It might be split at any position
+     * to more reads, collect it until the line end is received.
+     */
+    d = memchr(buf, '\n', len);
+    l = d ? (d + 1) - buf : len;
+    l2 = hc->hc_chunk_csize + l;
+    if (l2 > 16*1024)
+      return -EMSGSIZE;
+    if (l2 > hc->hc_chunk_alloc) {
+      hc->hc_chunk = tvh_realloc(hc->hc_chunk, l2 + 1);
+      hc->hc_chunk_alloc = l2;
     }
-    if (l) {
-      hc->hc_chunk_csize = 0;
-      if (hc->hc_chunk_trails) {
-        buf += l;
-        len -= l;
-        if (s[0] == '\0') {
-          *end = 1;
-          return old - len;
-        }
-        res = http_client_parse_arg(&hc->hc_args, s);
-        if (res < 0)
-          return res;
-        continue;
+    s = hc->hc_chunk;
+    memcpy(s + hc->hc_chunk_csize, buf, l);
+    hc->hc_chunk_csize = l2;
+    buf += l;
+    len -= l;
+    if (d == NULL)
+      break;
+    hc->hc_chunk_csize = 0;
+    while (l2 > 0 && (s[l2-1] == '\n' || s[l2-1] == '\r'))
+      l2--;
+    s[l2] = '\0';
+    if (hc->hc_chunk_trails) {
+      if (s[0] == '\0') {
+        *end = 1;
+        return old - len;
       }
-      d = s + 1;
-      while (*d == '0' && *d)
-        d++;
-      if (s[0] == '0' && *d == '\0')
-        hc->hc_chunk_trails = 1;
-      else {
-        hc->hc_chunk_size = strtoll(s, NULL, 16);
-        if (hc->hc_chunk_size == 0)
-          return -EIO;
-        if (hc->hc_chunk_size > 256*1024)
-          return -EMSGSIZE;
-        hc->hc_chunk_size += 2; /* CR-LF */
-        if (hc->hc_chunk_alloc < hc->hc_chunk_size) {
-          hc->hc_chunk = tvh_realloc(hc->hc_chunk, hc->hc_chunk_size + 1);
-          hc->hc_chunk[hc->hc_chunk_size] = '\0';
-          hc->hc_chunk_alloc = hc->hc_chunk_size;
-        }
-      }
-      buf += l;
-      len -= l;
-    } else {
-      l2 = hc->hc_chunk_csize + len;
-      if (l2 > hc->hc_chunk_alloc) {
-        hc->hc_chunk = tvh_realloc(hc->hc_chunk, l2 + 1);
-        hc->hc_chunk[l2] = '\0';
-        hc->hc_chunk_alloc = l2;
-      }
-      memcpy(hc->hc_chunk + hc->hc_chunk_csize, buf, len);
-      hc->hc_chunk_csize += len;
-      buf += len;
-      len -= len;
+      res = http_client_parse_arg(&hc->hc_args, s);
+      if (res < 0)
+        return res;
+      continue;
+    }
+    if (!isxdigit((unsigned char)s[0]))
+      return -EIO;
+    hc->hc_chunk_size = strtoull(s, NULL, 16);
+    if (hc->hc_chunk_size == 0) {
+      hc->hc_chunk_trails = 1;
+      continue;
+    }
+    if (hc->hc_chunk_size > 256*1024) {
+      hc->hc_chunk_size = 0;
+      return -EMSGSIZE;
+    }
+    hc->hc_chunk_size += 2; /* CR-LF */
+    if (hc->hc_chunk_alloc < hc->hc_chunk_size) {
+      hc->hc_chunk = tvh_realloc(hc->hc_chunk, hc->hc_chunk_size + 1);
+      hc->hc_chunk_alloc = hc->hc_chunk_size;
     }
   }
   return old;
@@ -1117,6 +1126,8 @@ header:
   }
   if ((hc->hc_code = atoi(argv[1])) < 200)
     return http_client_flush(hc, -EINVAL);
+  if (hc->hc_code == HTTP_STATUS_OK)
+    hc->hc_redirects = 0; /* limit only the redirects in a row */
   while ((p = strtok_r(NULL, "\r\n", &saveptr)) != NULL) {
     res = http_client_parse_arg(&hc->hc_args, p);
     if (res < 0)
