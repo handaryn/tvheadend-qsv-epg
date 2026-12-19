@@ -29,6 +29,7 @@
 #include "tvheadend.h"
 #include "access.h"
 #include "api.h"
+#include "epggrab.h"
 #include "htsbuf.h"
 #include "htsmsg_json.h"
 #include "http.h"
@@ -42,10 +43,10 @@
 #include <sys/stat.h>
 
 #define M3UM_DEFAULT_FOLDER  "/config/list"
-#define M3UM_MAX_SIZE        (64*1024*1024)
+#define M3UM_MAX_SIZE        (128*1024*1024)
 /* parse_m3u() duplicates attribute values on the stack */
 #define M3UM_MAX_LINE        (128*1024)
-#define M3UM_FETCH_TIMEOUT   60 /* seconds */
+#define M3UM_FETCH_TIMEOUT   180 /* seconds */
 #define M3UM_MAX_CHNO        999999999
 
 /* Comment lines remembering how a playlist was generated */
@@ -133,6 +134,39 @@ m3um_is_supported ( const char *url )
   return m3um_is_http(url) || m3um_is_local(url) ||
          m3um_has_prefix(url, "rtsp://") || m3um_has_prefix(url, "rtsps://") ||
          m3um_has_prefix(url, "udp://")  || m3um_has_prefix(url, "rtp://");
+}
+
+/*
+ * Movies and series of the Xtream Codes like providers, video files
+ */
+static int
+m3um_is_vod ( const char *url )
+{
+  static const char *exts[] = { ".mp4", ".mkv", ".avi" };
+  const char *s, *e;
+  int i;
+
+  if (!m3um_is_http(url))
+    return 0;
+  s  = strstr(url, "://") + 3;
+  s += strcspn(s, "/?#");
+  e  = s + strcspn(s, "?#");
+  for (i = 0; i < ARRAY_SIZE(exts); i++)
+    if (e - s > 4 && !strncasecmp(e - 4, exts[i], 4))
+      return 1;
+  for (; s < e; s++)
+    if (*s == '/' && (!strncasecmp(s, "/movie/", 7) ||
+                      !strncasecmp(s, "/series/", 8)))
+      return 1;
+  return 0;
+}
+
+/* Value of the tvh-epg attribute which disables the OTA EPG scan */
+static int
+m3um_epg_disabled ( const char *s )
+{
+  return !strcmp(s, "0") || !strcmp(s, "none") || !strcmp(s, "disable") ||
+         !strcmp(s, "off");
 }
 
 /*
@@ -810,15 +844,16 @@ api_m3umanager_parse
   char folder[PATH_MAX], path[PATH_MAX];
   char *data = NULL, *final_url = NULL, *tpl = NULL, *custom = NULL, *full;
   const char *filename, *url, *content, *s;
-  htsmsg_t *tofree, *m = NULL, *items, *item, *channels;
+  htsmsg_t *tofree, *m = NULL, *items, *item, *channels, *ch;
   htsmsg_field_t *f;
-  int count = 0, unsupported = 0, blocked = 0;
+  int count = 0, unsupported = 0, blocked = 0, vod = 0, ota_epg = 0, live_only;
   int64_t s64;
 
   args     = m3um_args(args, &tofree);
   filename = htsmsg_get_str(args, "filename");
   url      = htsmsg_get_str(args, "url");
   content  = htsmsg_get_str(args, "content");
+  live_only = htsmsg_get_bool_or_default(args, "live_only", 0);
 
   if (filename && *filename) {
     url = NULL;
@@ -876,8 +911,18 @@ api_m3umanager_parse
         /* a remote server must not choose the commands executed here */
         blocked++;
       } else {
-        htsmsg_add_msg(channels, NULL, m3um_channel(item, full));
-        count++;
+        ch = m3um_channel(item, full);
+        if (live_only && m3um_is_vod(htsmsg_get_str(ch, "url") ?: "")) {
+          htsmsg_destroy(ch);
+          vod++;
+        } else {
+          /* a downloaded playlist does not decide about the OTA EPG scan */
+          if (url == NULL && (s = htsmsg_get_str(item, "tvh-epg")) != NULL &&
+              *s && !m3um_epg_disabled(s))
+            ota_epg = 1;
+          htsmsg_add_msg(channels, NULL, ch);
+          count++;
+        }
       }
       free(full);
     }
@@ -891,6 +936,8 @@ api_m3umanager_parse
   htsmsg_add_s64(*resp, "total", count);
   htsmsg_add_s64(*resp, "unsupported", unsupported);
   htsmsg_add_s64(*resp, "blocked", blocked);
+  htsmsg_add_s64(*resp, "vod", vod);
+  htsmsg_add_bool(*resp, "ota_epg", ota_epg);
   if (tpl && str2val(tpl, m3um_templates) >= 0)
     htsmsg_add_str(*resp, "pipe_template", tpl);
   if (custom)
@@ -904,6 +951,790 @@ out:
   free(custom);
   free(final_url);
   free(data);
+  htsmsg_destroy(tofree);
+  return 0;
+}
+
+/* **************************************************************************
+ * EPG channels (the loaded channels of the EPG grabbers)
+ * *************************************************************************/
+
+typedef struct m3um_epg {
+  char     *id;
+  char     *name;
+  char     *icon;
+  char     *module;
+  htsmsg_t *names;   /* all names, may be NULL */
+  int       ota;
+  int       order;
+} m3um_epg_t;
+
+/* Make a copy, so the matching is done without global_lock */
+static m3um_epg_t *
+m3um_epg_load ( int *count )
+{
+  epggrab_channel_t *ec;
+  m3um_epg_t *list = NULL, *e;
+  int n = 0, alloc = 0;
+
+  tvh_mutex_lock(&global_lock);
+  TAILQ_FOREACH(ec, &epggrab_channel_entries, all_link) {
+    if (!ec->enabled || !ec->mod->enabled || ec->id == NULL || *ec->id == '\0')
+      continue;
+    if (n == alloc) {
+      alloc = alloc ? alloc * 2 : 256;
+      list = realloc(list, alloc * sizeof(*list));
+    }
+    e = &list[n];
+    e->id     = strdup(ec->id);
+    e->name   = strdup(ec->name ?: "");
+    e->icon   = strdup(ec->icon ?: "");
+    e->module = strdup(ec->mod->name ?: ec->mod->id);
+    e->names  = ec->names ? htsmsg_copy(ec->names) : NULL;
+    e->ota    = epggrab_channel_is_ota(ec);
+    e->order  = n++;
+  }
+  tvh_mutex_unlock(&global_lock);
+  *count = n;
+  return list;
+}
+
+static void
+m3um_epg_free ( m3um_epg_t *list, int count )
+{
+  int i;
+
+  for (i = 0; i < count; i++) {
+    free(list[i].id);
+    free(list[i].name);
+    free(list[i].icon);
+    free(list[i].module);
+    htsmsg_destroy(list[i].names);
+  }
+  free(list);
+}
+
+/* The same ID may be provided by more grabbers, OTA is the last choice */
+static int
+m3um_epg_cmp_id ( const void *a, const void *b )
+{
+  const m3um_epg_t *e1 = a, *e2 = b;
+  return strcmp(e1->id, e2->id) ?: (e1->ota - e2->ota) ?: (e1->order - e2->order);
+}
+
+static int
+m3um_epg_cmp_name ( const void *a, const void *b )
+{
+  const m3um_epg_t *e1 = *(const m3um_epg_t **)a, *e2 = *(const m3um_epg_t **)b;
+  return strcasecmp(e1->name, e2->name) ?: strcmp(e1->id, e2->id);
+}
+
+/*
+ * Arguments: query (all words must be in the name or ID), start, limit
+ */
+static int
+api_m3umanager_epg_channels
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *tofree, *l, *m;
+  m3um_epg_t *list, **sel;
+  char *query, *word, *save;
+  int64_t start, limit;
+  int i, n, count = 0;
+
+  args  = m3um_args(args, &tofree);
+  start = htsmsg_get_s64_or_default(args, "start", 0);
+  limit = htsmsg_get_s64_or_default(args, "limit", 0);  /* 0 = all */
+
+  list = m3um_epg_load(&n);
+  if (n > 0)
+    qsort(list, n, sizeof(*list), m3um_epg_cmp_id);
+  sel = malloc(MAX(n, 1) * sizeof(*sel));
+  for (i = 0; i < n; i++) {
+    if (i > 0 && !strcmp(list[i].id, list[i-1].id))
+      continue;
+    query = strdup(htsmsg_get_str(args, "query") ?: "");
+    for (word = strtok_r(query, " ", &save); word; word = strtok_r(NULL, " ", &save))
+      if (!strcasestr(list[i].name, word) && !strcasestr(list[i].id, word))
+        break;
+    free(query);
+    if (word == NULL)
+      sel[count++] = &list[i];
+  }
+  qsort(sel, count, sizeof(*sel), m3um_epg_cmp_name);
+
+  l = htsmsg_create_list();
+  for (i = MAX(start, 0); i < count && (limit <= 0 || i - start < limit); i++) {
+    m = htsmsg_create_map();
+    htsmsg_add_str(m, "id", sel[i]->id);
+    htsmsg_add_str(m, "name", sel[i]->name);
+    htsmsg_add_str(m, "icon", sel[i]->icon);
+    htsmsg_add_str(m, "module", sel[i]->module);
+    htsmsg_add_msg(l, NULL, m);
+  }
+  *resp = htsmsg_create_map();
+  htsmsg_add_bool(*resp, "success", 1);
+  htsmsg_add_s64(*resp, "total", count);
+  htsmsg_add_msg(*resp, "entries", l);
+
+  free(sel);
+  m3um_epg_free(list, n);
+  htsmsg_destroy(tofree);
+  return 0;
+}
+
+/* **************************************************************************
+ * EPG auto-match
+ *
+ * The names are reduced to keys without the country, quality and source
+ * decorations. Different keys never match, except for the generic words
+ * ("Dave TV" - "Dave") and one typo in a longer word. Numbers must be always
+ * equal. A missing EPG is better than an EPG of another channel.
+ * *************************************************************************/
+
+#define M3UM_NAME_MAX    256
+#define M3UM_TOKENS      32
+
+#define M3UM_SCORE_KEY   100
+#define M3UM_SCORE_LOOSE 90
+#define M3UM_SCORE_TYPO  80
+
+enum { M3UM_Q_NONE, M3UM_Q_SD, M3UM_Q_HD, M3UM_Q_UHD };
+
+typedef struct m3um_name {
+  char key[M3UM_NAME_MAX];    /* joined words */
+  char loose[M3UM_NAME_MAX];  /* joined words without the generic ones */
+  char words[M3UM_NAME_MAX];  /* space separated words */
+  char country[4];
+  int  quality;
+} m3um_name_t;
+
+typedef struct m3um_token {
+  char text[64];
+  char before, after;  /* the nearest punctuation or 0 */
+  char space;          /* white space between the word and 'after' */
+  int  bracket;        /* number of the bracket group or 0 */
+  int  drop;
+} m3um_token_t;
+
+static int
+m3um_in_list ( const char *s, const char *const *list )
+{
+  for (; *list; list++)
+    if (!strcmp(s, *list))
+      return 1;
+  return 0;
+}
+
+static int
+m3um_is_number ( const char *s )
+{
+  return *s && s[strspn(s, "0123456789")] == '\0';
+}
+
+/*
+ * Lower-case text; superscript letters (a popular way to write HD or RAW) and
+ * accents are converted to ASCII, symbols to '|', other letters are copied
+ */
+static void
+m3um_fold ( const char *src, char *dst, size_t len )
+{
+  static const char latin[] =
+    "aaaaaaaceeeeiiiidnoooooxouuuuyps"
+    "aaaaaaaceeeeiiiidnoooooxouuuuypy";
+  static const struct { uint16_t code; char c; } super[] = {
+    { 0xb9, '1' }, { 0xb2, '2' }, { 0xb3, '3' }, { 0x2070, '0' },
+    { 0x2074, '4' }, { 0x2075, '5' }, { 0x2076, '6' }, { 0x2077, '7' },
+    { 0x2078, '8' }, { 0x2079, '9' },
+    { 0x1d2c, 'a' }, { 0x1d2e, 'b' }, { 0x1d30, 'd' }, { 0x1d31, 'e' },
+    { 0x1d33, 'g' }, { 0x1d34, 'h' }, { 0x1d35, 'i' }, { 0x1d37, 'k' },
+    { 0x1d38, 'l' }, { 0x1d39, 'm' }, { 0x1d3a, 'n' }, { 0x1d3c, 'o' },
+    { 0x1d3e, 'p' }, { 0x1d3f, 'r' }, { 0x1d40, 't' }, { 0x1d41, 'u' },
+    { 0x1d42, 'w' }, { 0x2c7d, 'v' }, { 0x1d43, 'a' }, { 0x1d48, 'd' },
+    { 0x1d49, 'e' }, { 0x1d4f, 'k' }, { 0x1d56, 'p' }, { 0x1d58, 'u' },
+    { 0x1d5b, 'v' }, { 0x1d9c, 'c' }, { 0x1da0, 'f' }, { 0x02b0, 'h' },
+    { 0x02b3, 'r' }, { 0x02b7, 'w' }, { 0x02e2, 's' },
+  };
+  const unsigned char *s = (const unsigned char *)src;
+  size_t o = 0;
+  uint32_t c;
+  int i, n, sup, last = 0;
+
+  while (*s && o + 6 < len) {
+    n = *s < 0x80 ? 1 : *s >= 0xf0 ? 4 : *s >= 0xe0 ? 3 : 2;
+    c = n == 1 ? *s : *s & (0xff >> (n + 1));
+    for (i = 1; i < n && (s[i] & 0xc0) == 0x80; i++)
+      c = (c << 6) | (s[i] & 0x3f);
+    n = i;
+    for (i = sup = 0; c >= 0x80 && i < ARRAY_SIZE(super); i++)
+      if (super[i].code == c) {
+        sup = 1;
+        c = super[i].c;
+        break;
+      }
+    if (sup != last)
+      dst[o++] = ' ';
+    last = sup;
+    if (c >= 0xc0 && c <= 0xff)
+      c = latin[c - 0xc0];
+    else if (c == 0xa0)
+      c = ' ';
+    else if (c >= 0x2010 && c <= 0x2015)
+      c = '-';
+    else if (c == 0x2018 || c == 0x2019)
+      c = '\'';
+    else if ((c >= 0x80 && c < 0xc0) || (c >= 0x2000 && c < 0x2c00) ||
+             (c >= 0x3000 && c < 0x3040) || (c >= 0xe000 && c < 0xf900) ||
+             (c >= 0xfe00 && c < 0xfe10) || c >= 0x1f000)
+      c = '|';
+    if (c < 0x80) {
+      if (c != '\'')
+        dst[o++] = tolower(c);
+    } else {
+      memcpy(dst + o, s, n);
+      o += n;
+    }
+    s += n;
+  }
+  dst[o] = '\0';
+}
+
+static int
+m3um_is_word ( char c )
+{
+  return isalnum((unsigned char)c) || (unsigned char)c >= 0x80;
+}
+
+static int
+m3um_tokenize ( const char *s, m3um_token_t *tok )
+{
+  const char *begin = s;
+  m3um_token_t *t = NULL;
+  int n = 0, group = 0, bracket = 0;
+  size_t l;
+  char before = 0;
+
+  while (*s) {
+    if (m3um_is_word(*s) || *s == '&' || *s == '+') {
+      if (n == M3UM_TOKENS)
+        break;
+      t = &tok[n++];
+      memset(t, 0, sizeof(*t));
+      t->before  = before;
+      t->bracket = bracket;
+      before = 0;
+      if (*s == '&' || *s == '+') {
+        strcpy(t->text, *s == '&' ? "and" : "plus");
+        s++;
+        continue;
+      }
+      for (l = 0; *s; s++) {
+        if (m3um_is_word(*s)) {
+          if (l < sizeof(t->text) - 1)
+            t->text[l++] = *s;
+        } else if (*s != '.' || !m3um_is_word(s[1]) || m3um_is_word(s[2]) ||
+                   (s - 1 > begin && m3um_is_word(s[-2]))) {
+          break; /* not initials like "U.K" */
+        }
+      }
+      continue;
+    }
+    if (*s == '(' || *s == '[' || *s == '{')
+      bracket = ++group;
+    else if (*s == ')' || *s == ']' || *s == '}')
+      bracket = 0;
+    if (isspace((unsigned char)*s)) {
+      if (t && !t->after)
+        t->space = 1;
+    } else {
+      if (t && !t->after)
+        t->after = *s;
+      before = *s;
+    }
+    s++;
+  }
+  return n;
+}
+
+static const char *
+m3um_country ( const char *s )
+{
+  static const char *const codes[] = {
+    "uk", "ie", "us", "ca", "au", "nz", "za", "de", "at", "ch", "fr", "be",
+    "nl", "es", "pt", "it", "se", "no", "dk", "fi", "pl", "cz", "sk", "hu",
+    "ro", "bg", "gr", "tr", "al", "hr", "rs", "ba", "si", "mk", "ua", "ru",
+    "il", "in", "pk", "bd", "br", "ar", "mx", NULL
+  };
+
+  if (!strcmp(s, "gb") || !strcmp(s, "gbr"))
+    return "uk";
+  if (!strcmp(s, "irl") || !strcmp(s, "ire"))
+    return "ie";
+  if (!strcmp(s, "usa"))
+    return "us";
+  return m3um_in_list(s, codes) ? s : NULL;
+}
+
+/* Returns quality or -1 when the word is not a quality / format tag */
+static int
+m3um_quality ( const char *s )
+{
+  static const char *const uhd[]   = { "uhd", "4k", "8k", "2160p", "3840p", NULL };
+  static const char *const hd[]    = { "hd", "fhd", "qhd", "1080p", "1080i",
+                                       "1080", "720p", "720", NULL };
+  static const char *const sd[]    = { "sd", "576p", "576i", "480p", "480i", NULL };
+  static const char *const other[] = { "raw", "hevc", "avc", "h264", "h265",
+                                       "x264", "x265", "hdr", "hdr10", "hq",
+                                       "lq", "vip", "backup", "bkp", NULL };
+  size_t l = strspn(s, "0123456789");
+
+  if (m3um_in_list(s, uhd))
+    return M3UM_Q_UHD;
+  if (m3um_in_list(s, hd))
+    return M3UM_Q_HD;
+  if (m3um_in_list(s, sd))
+    return M3UM_Q_SD;
+  if (m3um_in_list(s, other) || (l > 0 && !strcmp(s + l, "fps")))
+    return M3UM_Q_NONE;
+  return -1;
+}
+
+/* Join the words, keep two numbers separated; sports = sport */
+static void
+m3um_join ( char *dst, const char *word )
+{
+  size_t l = strlen(dst);
+  char *s;
+
+  if (l + strlen(word) + 2 > M3UM_NAME_MAX)
+    return;
+  if (l && isdigit((unsigned char)dst[l-1]) && isdigit((unsigned char)*word))
+    dst[l++] = '.';
+  strcpy(dst + l, word);
+  l = strlen(dst);
+  if (l >= 6 && !strcmp(s = dst + l - 6, "sports"))
+    s[5] = '\0';
+}
+
+static void
+m3um_normalize ( const char *name, m3um_name_t *r )
+{
+  static const char *const numbers[] = {
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"
+  };
+  static const char *const sources[] = {
+    "source", "src", "server", "backup", "bkp", "feed", NULL
+  };
+  static const char *const generic[] = { "channel", "tv", "network", "the", NULL };
+  m3um_token_t tok[M3UM_TOKENS], *t, *p;
+  char buf[M3UM_NAME_MAX], num[4];
+  const char *c, *s;
+  int i, j, n, q;
+
+  memset(r, 0, sizeof(*r));
+  m3um_fold(name, buf, sizeof(buf));
+  n = m3um_tokenize(buf, tok);
+
+  /* Country and "VIP" at the beginning */
+  for (i = 0; i + 1 < n; i++) {
+    t = &tok[i];
+    if (strcmp(t->text, "vip")) {
+      if ((c = m3um_country(t->text)) == NULL)
+        break;
+      /* not "Al-Jazeera", "beIN" or "IT Crowd" */
+      if (strcmp(c, "uk") && strcmp(t->text, "usa") &&
+          (!t->after || !strchr(":|-])}/", t->after) ||
+           (t->after == '-' && !t->space && strcmp(c, "us"))))
+        break;
+      if (!*r->country)
+        strlcpy(r->country, c, sizeof(r->country));
+    }
+    t->drop = 1;
+  }
+
+  for (; i < n; i++) {
+    t = &tok[i];
+    p = i > 0 ? t - 1 : NULL;
+    if (t->drop)
+      continue;
+    /* (UK), [A] */
+    if (t->bracket && (p == NULL || p->bracket != t->bracket) &&
+        (i + 1 == n || t[1].bracket != t->bracket)) {
+      c = m3um_country(t->text);
+      if (c && !*r->country)
+        strlcpy(r->country, c, sizeof(r->country));
+      if (c || t->text[1] == '\0') {
+        t->drop = 1;
+        continue;
+      }
+    }
+    /* Source 1 */
+    if (m3um_in_list(t->text, sources) && i + 1 < n &&
+        (m3um_is_number(t[1].text) || t[1].text[1] == '\0')) {
+      t->drop = t[1].drop = 1;
+      continue;
+    }
+    if (t->bracket && !strcmp(t->text, "source")) {
+      t->drop = 1;
+      continue;
+    }
+    /* H.265, Ultra HD, Full HD */
+    if (i + 1 < n &&
+        ((!strcmp(t->text, "h") && (!strcmp(t[1].text, "264") ||
+                                    !strcmp(t[1].text, "265"))) ||
+         ((!strcmp(t->text, "ultra") || !strcmp(t->text, "full")) &&
+          !strcmp(t[1].text, "hd")))) {
+      if (*t->text != 'h')
+        r->quality = *t->text == 'u' ? M3UM_Q_UHD : M3UM_Q_HD;
+      t->drop = t[1].drop = 1;
+      continue;
+    }
+    if ((q = m3um_quality(t->text)) >= 0 &&
+        !(p && !strcmp(t->text, "raw") && !strcmp(p->text, "wwe"))) {
+      r->quality = MAX(r->quality, q);
+      t->drop = 1;
+      /* the "HD+" platform */
+      if (q == M3UM_Q_HD && i + 1 < n && !strcmp(t[1].text, "plus") &&
+          (i + 2 == n || !m3um_is_number(t[2].text)))
+        t[1].drop = 1;
+    }
+  }
+
+  /* Country at the end: "Discovery UK", "SkyNews.uk" */
+  for (i = n - 1; i > 0 && tok[i].drop; i--);
+  if (i > 0 && (c = m3um_country(tok[i].text)) != NULL &&
+      (tok[i].before == '.' || !strcmp(c, "uk") || !strcmp(tok[i].text, "usa"))) {
+    tok[i].drop = 1;
+    if (!*r->country)
+      strlcpy(r->country, c, sizeof(r->country));
+    if (tok[i].before == '.' && i > 1 && !strcmp(tok[i-1].text, "co"))
+      tok[i-1].drop = 1;
+  }
+
+  /* The name contains only decorations ("4K"), use it as it is */
+  for (i = 0; i < n && tok[i].drop; i++);
+  if (i == n)
+    for (i = 0; i < n; i++)
+      tok[i].drop = 0;
+
+  for (i = j = 0; i < n; i++)
+    if (!tok[i].drop) {
+      if (i != j)
+        tok[j] = tok[i];
+      j++;
+    }
+  n = j;
+
+  for (i = 0; i < n; i++) {
+    s = tok[i].text;
+    if (i > 0)
+      for (j = 0; j < ARRAY_SIZE(numbers); j++)
+        if (!strcmp(s, numbers[j])) {
+          snprintf(num, sizeof(num), "%d", j + 1);
+          s = num;
+          break;
+        }
+    if (m3um_is_number(s))
+      while (*s == '0' && s[1]) s++;
+    /* Plus Event 1 = Plus 1 = +1 */
+    if (i > 0 && i + 1 < n && !strcmp(s, "event") &&
+        !strcmp(tok[i-1].text, "plus") && m3um_is_number(tok[i+1].text))
+      continue;
+    m3um_join(r->key, s);
+    if (*r->words)
+      strlcat(r->words, " ", sizeof(r->words));
+    strlcat(r->words, strcmp(s, "sports") ? s : "sport", sizeof(r->words));
+    if (!m3um_in_list(s, generic))
+      m3um_join(r->loose, s);
+  }
+  /* "Channel 5" = "5", but there is nothing usable in a longer number */
+  if (m3um_is_number(r->loose)) {
+    if (r->loose[1] == '\0' && (n == 1 || (n == 2 && !strcmp(tok[0].text, "channel"))))
+      snprintf(r->loose, sizeof(r->loose), "channel%s",
+               r->key + strlen(r->key) - 1);
+    else
+      r->loose[0] = '\0';
+  }
+}
+
+/* One edit (insert, delete, replace, swap) in a longer word */
+static int
+m3um_word_typo ( const char *a, size_t la, const char *b, size_t lb )
+{
+  size_t i, j;
+
+  if (MIN(la, lb) < 5 || la > lb + 1 || lb > la + 1 || *a != *b)
+    return 0;
+  for (i = 0; i < la; i++)
+    if (isdigit((unsigned char)a[i])) return 0;
+  for (i = 0; i < lb; i++)
+    if (isdigit((unsigned char)b[i])) return 0;
+  for (i = 0; i < MIN(la, lb) && a[i] == b[i]; i++);
+  for (j = 0; j < MIN(la, lb) - i && a[la-j-1] == b[lb-j-1]; j++);
+  if (i + j + 1 >= MAX(la, lb))
+    return 1;
+  return la == lb && i + j + 2 == la && a[i] == b[i+1] && a[i+1] == b[i];
+}
+
+/* The same words, only one of them with a typo */
+static int
+m3um_typo ( const char *a, const char *b )
+{
+  size_t la, lb;
+  int typos = 0;
+
+  while (*a && *b) {
+    la = strcspn(a, " ");
+    lb = strcspn(b, " ");
+    if (la != lb || memcmp(a, b, la)) {
+      if (typos++ || !m3um_word_typo(a, la, b, lb))
+        return 0;
+    }
+    a += la; a += *a == ' ';
+    b += lb; b += *b == ' ';
+  }
+  return !*a && !*b && typos == 1;
+}
+
+typedef struct m3um_key {
+  const char       *key;
+  const m3um_epg_t *epg;
+  const m3um_name_t *name;
+  int               order;
+} m3um_key_t;
+
+typedef struct m3um_index {
+  m3um_name_t *names;
+  m3um_key_t  *keys;      /* sorted by key */
+  m3um_key_t  *loose;     /* sorted by loose */
+  int          count;
+  int          alloc;
+} m3um_index_t;
+
+static int
+m3um_key_cmp ( const void *a, const void *b )
+{
+  const m3um_key_t *k1 = a, *k2 = b;
+  return strcmp(k1->key, k2->key) ?: (k1->order - k2->order);
+}
+
+static void
+m3um_index_add ( m3um_index_t *ix, const m3um_epg_t *e, const char *name,
+                 const char *country )
+{
+  m3um_name_t *nm;
+  const char *s;
+
+  if (ix->count == ix->alloc) {
+    ix->alloc = ix->alloc ? ix->alloc * 2 : 1024;
+    ix->names = realloc(ix->names, ix->alloc * sizeof(*ix->names));
+    ix->keys  = realloc(ix->keys, ix->alloc * sizeof(*ix->keys));
+  }
+  nm = &ix->names[ix->count];
+  m3um_normalize(name, nm);
+  if (*nm->key == '\0')
+    return;
+  /* channel numbers are often listed as the alternative names */
+  for (s = nm->key; *s && !isalpha((unsigned char)*s) && !(*s & 0x80); s++);
+  if (*s == '\0' && name != e->name)
+    return;
+  if (!*nm->country)
+    strlcpy(nm->country, country, sizeof(nm->country));
+  ix->keys[ix->count].epg   = e;
+  ix->keys[ix->count].order = ix->count;
+  ix->count++;
+}
+
+static void
+m3um_index_build ( m3um_index_t *ix, const m3um_epg_t *list, int count )
+{
+  htsmsg_field_t *f;
+  m3um_name_t id;
+  const char *s;
+  int i;
+
+  memset(ix, 0, sizeof(*ix));
+  for (i = 0; i < count; i++) {
+    m3um_normalize(list[i].id, &id);
+    m3um_index_add(ix, &list[i], list[i].name, id.country);
+    if (list[i].names)
+      HTSMSG_FOREACH(f, list[i].names)
+        if ((s = htsmsg_field_get_str(f)) != NULL && strcmp(s, list[i].name))
+          m3um_index_add(ix, &list[i], s, id.country);
+    m3um_index_add(ix, &list[i], list[i].id, id.country);
+  }
+  if (ix->count == 0)
+    return;
+  ix->loose = malloc(ix->count * sizeof(*ix->loose));
+  for (i = 0; i < ix->count; i++) {
+    ix->keys[i].name = &ix->names[i];
+    ix->loose[i]     = ix->keys[i];
+    ix->keys[i].key  = ix->names[i].key;
+    ix->loose[i].key = ix->names[i].loose;
+  }
+  qsort(ix->keys, ix->count, sizeof(*ix->keys), m3um_key_cmp);
+  qsort(ix->loose, ix->count, sizeof(*ix->loose), m3um_key_cmp);
+}
+
+static void
+m3um_index_free ( m3um_index_t *ix )
+{
+  free(ix->names);
+  free(ix->keys);
+  free(ix->loose);
+}
+
+/* Preference between the EPG channels with the same key, 0 = do not use */
+static int
+m3um_rank ( const m3um_name_t *ch, const m3um_key_t *k )
+{
+  const m3um_name_t *nm = k->name;
+  int r = 1;
+
+  if (*ch->country && *nm->country) {
+    if (!strcmp(ch->country, nm->country))
+      r += 200;
+    else if ((strcmp(ch->country, "uk") && strcmp(ch->country, "ie")) ||
+             (strcmp(nm->country, "uk") && strcmp(nm->country, "ie")))
+      return 0;
+  } else {
+    r += 100;
+  }
+  if (!k->epg->ota)
+    r += 50;
+  if (nm->quality == ch->quality)
+    r += 20;
+  else if (nm->quality == M3UM_Q_NONE)
+    r += 10;
+  return r;
+}
+
+static const m3um_epg_t *
+m3um_lookup ( const m3um_key_t *keys, int count, const char *key,
+              const m3um_name_t *ch )
+{
+  const m3um_epg_t *best = NULL;
+  int lo = 0, hi = count, mid, r, rank = 0;
+
+  if (*key == '\0')
+    return NULL;
+  while (lo < hi) {
+    mid = (lo + hi) / 2;
+    if (strcmp(keys[mid].key, key) < 0) lo = mid + 1; else hi = mid;
+  }
+  for (; lo < count && !strcmp(keys[lo].key, key); lo++)
+    if ((r = m3um_rank(ch, &keys[lo])) > rank) {
+      rank = r;
+      best = keys[lo].epg;
+    }
+  return best;
+}
+
+static const m3um_epg_t *
+m3um_match ( const m3um_index_t *ix, const char *name, const char *group, int *score )
+{
+  const m3um_epg_t *e, *best = NULL;
+  const char *key = NULL;
+  m3um_name_t ch, gr;
+  int i, r, rank = 0;
+
+  m3um_normalize(name, &ch);
+  if (!*ch.country && group) {
+    m3um_normalize(group, &gr);
+    strlcpy(ch.country, gr.country, sizeof(ch.country));
+  }
+
+  *score = M3UM_SCORE_KEY;
+  if ((e = m3um_lookup(ix->keys, ix->count, ch.key, &ch)) != NULL)
+    return e;
+  *score = M3UM_SCORE_LOOSE;
+  if ((e = m3um_lookup(ix->loose, ix->count, ch.loose, &ch)) != NULL)
+    return e;
+  *score = M3UM_SCORE_TYPO;
+  for (i = 0; i < ix->count; i++) {
+    if (!m3um_typo(ch.words, ix->keys[i].name->words) ||
+        (r = m3um_rank(&ch, &ix->keys[i])) == 0)
+      continue;
+    if (key && strcmp(key, ix->keys[i].key))
+      return NULL; /* ambiguous */
+    key = ix->keys[i].key;
+    if (r > rank) {
+      rank = r;
+      best = ix->keys[i].epg;
+    }
+  }
+  return best;
+}
+
+/*
+ * Arguments: channels - list of { idx, name, group, tvg_id, tvg_logo }
+ *            overwrite - match also the channels with tvg_id
+ * Only the matched channels are returned, "idx" is copied (the default is the
+ * position in the list), "tvg_logo" is present only if it was blank.
+ */
+static int
+api_m3umanager_automatch_epg
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *tofree, *channels, *ch, *l, *m;
+  htsmsg_field_t *f;
+  const m3um_epg_t *e;
+  const char *s;
+  m3um_epg_t *list;
+  m3um_index_t ix;
+  int n, overwrite, score, pos = 0, total = 0, matched = 0, fuzzy = 0;
+
+  args = m3um_args(args, &tofree);
+  if ((channels = htsmsg_get_list(args, "channels")) == NULL) {
+    m3um_error(resp, _("No channels to match"));
+    goto out;
+  }
+  overwrite = htsmsg_get_bool_or_default(args, "overwrite", 0);
+
+  list = m3um_epg_load(&n);
+  if (n == 0) {
+    m3um_epg_free(list, n);
+    m3um_error(resp, _("There are no EPG grabber channels. Enable an EPG source "
+                       "and wait until it is loaded."));
+    goto out;
+  }
+  m3um_index_build(&ix, list, n);
+
+  l = htsmsg_create_list();
+  HTSMSG_FOREACH(f, channels) {
+    pos++;
+    if ((ch = htsmsg_field_get_map(f)) == NULL ||
+        (!overwrite && (s = htsmsg_get_str(ch, "tvg_id")) != NULL && *s))
+      continue;
+    total++;
+    e = m3um_match(&ix, htsmsg_get_str(ch, "name") ?: "",
+                   htsmsg_get_str(ch, "group"), &score);
+    if (e == NULL)
+      continue;
+    m = htsmsg_create_map();
+    htsmsg_add_s64(m, "idx", htsmsg_get_s64_or_default(ch, "idx", pos - 1));
+    htsmsg_add_str(m, "tvg_id", e->id);
+    s = htsmsg_get_str(ch, "tvg_logo");
+    if (*e->icon && (s == NULL || *s == '\0'))
+      htsmsg_add_str(m, "tvg_logo", e->icon);
+    htsmsg_add_str(m, "epg_name", e->name);
+    htsmsg_add_s64(m, "score", score);
+    htsmsg_add_msg(l, NULL, m);
+    matched++;
+    if (score < M3UM_SCORE_KEY)
+      fuzzy++;
+  }
+  m3um_index_free(&ix);
+  m3um_epg_free(list, n);
+
+  *resp = htsmsg_create_map();
+  htsmsg_add_bool(*resp, "success", 1);
+  htsmsg_add_s64(*resp, "total", total);
+  htsmsg_add_s64(*resp, "matched", matched);
+  htsmsg_add_s64(*resp, "fuzzy", fuzzy);
+  htsmsg_add_msg(*resp, "matches", l);
+
+out:
   htsmsg_destroy(tofree);
   return 0;
 }
@@ -1113,6 +1944,7 @@ typedef struct m3um_save {
   int         nused;
   int         count;
   int         untouched;  /* the template was not applied */
+  int         ota_epg;    /* allow the OTA EPG scan */
 } m3um_save_t;
 
 static void
@@ -1120,7 +1952,7 @@ m3um_write_channel ( FILE *fp, m3um_save_t *ms, htsmsg_t *ch, const char *chno )
 {
   htsmsg_t *attrs = htsmsg_get_map(ch, "attrs");
   htsmsg_field_t *f;
-  const char *name, *s, *vlcprog = NULL;
+  const char *name, *s, *vlcprog = NULL, *epg = NULL;
   char *url, *headers, *out, *clean;
   int tpl = ms->tpl;
 
@@ -1147,10 +1979,22 @@ m3um_write_channel ( FILE *fp, m3um_save_t *ms, htsmsg_t *ch, const char *chno )
         continue;
       if (!strcmp(name, "vlc-program"))
         vlcprog = s;
+      else if (!strcmp(name, "tvh-epg"))
+        epg = s;
       else
         m3um_write_attr(fp, name, s, "'");
     }
   }
+  /*
+   * The muxes have the OTA EPG scan enabled by default, but it opens the
+   * streams one by one and takes the connections from the provider's limit.
+   * Always write the value, it is applied also to the existing muxes.
+   */
+  if (!ms->ota_epg)
+    epg = "disable";
+  else if (epg == NULL || *epg == '\0' || m3um_epg_disabled(epg))
+    epg = "enable";
+  m3um_write_attr(fp, "tvh-epg", epg, "'");
   if (tpl != M3UM_TPL_RAW) {
     m3um_write_attr(fp, M3UM_ATTR_URL, url, "%22");
     m3um_write_attr(fp, M3UM_ATTR_HEADERS, headers, "'");
@@ -1260,6 +2104,7 @@ api_m3umanager_save
     goto out;
   }
   ms.start = start;
+  ms.ota_epg = htsmsg_get_bool_or_default(args, "ota_epg", 0);
 
   /* Channels */
   ms.groups = htsmsg_get_list(args, "groups");
@@ -1364,6 +2209,8 @@ void api_m3umanager_init ( void )
     { "m3umanager/list",  ACCESS_ADMIN, api_m3umanager_list,  NULL },
     { "m3umanager/parse", ACCESS_ADMIN, api_m3umanager_parse, NULL },
     { "m3umanager/save",  ACCESS_ADMIN, api_m3umanager_save,  NULL },
+    { "m3umanager/epg_channels",  ACCESS_ADMIN, api_m3umanager_epg_channels,  NULL },
+    { "m3umanager/automatch_epg", ACCESS_ADMIN, api_m3umanager_automatch_epg, NULL },
     { NULL },
   };
 

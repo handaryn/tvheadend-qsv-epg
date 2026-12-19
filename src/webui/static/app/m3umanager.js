@@ -10,6 +10,8 @@ tvheadend.m3umanager = function(panel, index)
     var DEFAULT_FOLDER = '/config/list';
     var FOLDER_KEY = 'tvh-m3umanager-folder';
     var PAGE_SIZE = 100;
+    /* the limit of the HTTP server for the request body */
+    var MAX_POST = 16 * 1024 * 1024;
 
     var encode = Ext.util.Format.htmlEncode;
     var mpanel = null;
@@ -45,10 +47,15 @@ tvheadend.m3umanager = function(panel, index)
 
     /* Call the API, all problems are passed to the failure callback */
     function api(method, data, success, failure) {
+        var body = Ext.encode(data);
+        if (body.length > MAX_POST || new Blob([body]).size > MAX_POST)
+            return error(_('The channel list or text is too large for one request (16 MB). ' +
+                           'Exclude some groups, use the URL instead of the text or skip VOD.'));
         tvheadend.Ajax({
             url: 'api/m3umanager/' + method,
-            jsonData: data,
-            timeout: 120000,
+            jsonData: body,
+            /* more than the server needs to give up a slow download */
+            timeout: 300000,
             success: function(d) {
                 var r;
                 try {
@@ -165,6 +172,11 @@ tvheadend.m3umanager = function(panel, index)
             hideLabel: true
         });
 
+        var liveOnly = new Ext.form.Checkbox({
+            boxLabel: _('Live TV only (skip VOD)'),
+            hideLabel: true
+        });
+
         function fetch() {
             var u = url.getValue().trim(), c = content.getValue();
             if (!u && !c.trim())
@@ -172,8 +184,11 @@ tvheadend.m3umanager = function(panel, index)
             if (u && c.trim())
                 return error(_('Use either the URL or the text, not both.'));
             guard(function() {
-                parse(u ? { url: u, ssl_peer_verify: verify.getValue() ? 1 : 0 }
-                        : { content: c });
+                var p = u ? { url: u, ssl_peer_verify: verify.getValue() ? 1 : 0 }
+                          : { content: c };
+                p.live_only = liveOnly.getValue() ? 1 : 0;
+                status_set(_('Loading the playlist, a large one may take a few minutes...'));
+                parse(p);
             });
         }
 
@@ -195,7 +210,13 @@ tvheadend.m3umanager = function(panel, index)
                     xtype: 'container',
                     layout: 'form',
                     margins: '0 0 0 15',
-                    width: 300,
+                    width: 200,
+                    items: [liveOnly]
+                }, {
+                    xtype: 'container',
+                    layout: 'form',
+                    margins: '0 0 0 15',
+                    width: 220,
                     items: [verify]
                 }]
             }]
@@ -284,7 +305,8 @@ tvheadend.m3umanager = function(panel, index)
             reader: new Ext.data.JsonReader({
                 root: 'channels',
                 totalProperty: 'total',
-                fields: ['idx', 'on', 'chno', 'name', 'group', 'tvg_id', 'url']
+                fields: ['idx', 'on', 'chno', 'name', 'group', 'tvg_id',
+                         'epg_name', 'url']
             }),
             listeners: {
                 update: function(s, r, op) {
@@ -294,11 +316,130 @@ tvheadend.m3umanager = function(panel, index)
                     c.on = r.get('on');
                     c.chno = String(r.get('chno'));
                     c.name = r.get('name');
+                    epg_set(c, r.get('tvg_id'));
                     dirty = true;
                     status_count();
                 }
             }
         });
+
+        /*
+         * EPG ID editor: a channel of the EPG grabbers or any text
+         */
+
+        var epgPicked = null;
+
+        /* The logo from the playlist is kept, the one from EPG follows the ID */
+        function epg_assign(c, id, name, icon) {
+            c.tvg_id = id;
+            c.epg_name = name;
+            if (!c.tvg_logo || c.tvg_logo === c.epg_logo)
+                c.tvg_logo = c.epg_logo = icon || '';
+        }
+
+        function epg_set(c, id) {
+            id = String(id || '').trim();
+            if (id === (c.tvg_id || ''))
+                return;
+            if (epgPicked && epgPicked.id === id)
+                epg_assign(c, id, epgPicked.name, epgPicked.icon);
+            else
+                epg_assign(c, id, '', '');
+        }
+
+        var epgCombo = new Ext.form.ComboBox({
+            store: new Ext.data.JsonStore({
+                url: 'api/m3umanager/epg_channels',
+                root: 'entries',
+                totalProperty: 'total',
+                fields: ['id', 'name', 'icon', 'module']
+            }),
+            mode: 'remote',
+            queryParam: 'query',
+            minChars: 1,
+            queryDelay: 300,
+            pageSize: 50,
+            valueField: 'id',
+            displayField: 'id',
+            triggerAction: 'all',
+            editable: true,
+            forceSelection: false,
+            /* Enter must keep the typed text, not the first found channel */
+            autoSelect: false,
+            selectOnFocus: true,
+            listWidth: 420,
+            listEmptyText: _('No EPG grabber channel found, the typed ID will be used'),
+            tpl: new Ext.XTemplate(
+                '<tpl for="."><div class="x-combo-list-item" ext:qtip="{[this.enc(values.module)]}">',
+                '<b>{name:htmlEncode}</b> &nbsp; {id:htmlEncode}</div></tpl>',
+                {
+                    /* a quick tip decodes the attribute and shows it as HTML */
+                    enc: function(v) { return encode(encode(v)); }
+                }
+            ),
+            listeners: {
+                select: function(f, r) {
+                    epgPicked = { id: r.get('id'), name: r.get('name'),
+                                  icon: r.get('icon') };
+                }
+            }
+        });
+
+        function automatch() {
+            chGrid.stopEditing();
+            var blank = [], used = [];
+            Ext.each(channels, function(c) {
+                if (included(c))
+                    (c.tvg_id ? used : blank).push(c);
+            });
+            if (!blank.length && !used.length)
+                return error(_('No channels are included.'));
+            if (!used.length)
+                return automatch_run(blank);
+            Ext.MessageBox.show({
+                title: _('Auto-Match EPG'),
+                msg: String.format(_('{0} channels already have an EPG ID. Match them again, too?'),
+                                   used.length),
+                buttons: Ext.Msg.YESNOCANCEL,
+                icon: Ext.MessageBox.QUESTION,
+                fn: function(btn) {
+                    if (btn === 'yes')
+                        automatch_run(blank.concat(used));
+                    else if (btn === 'no')
+                        automatch_run(blank);
+                }
+            });
+        }
+
+        function automatch_run(list) {
+            var all = channels;
+            if (!list.length)
+                return status_set(_('All included channels have an EPG ID.'));
+            status_set(_('Matching the EPG channels...'));
+            api('automatch_epg', {
+                overwrite: 1,
+                channels: list.map(function(c) {
+                    return { idx: c.idx, name: c.name || '', group: c.group || '',
+                             tvg_logo: c.tvg_logo && c.tvg_logo !== c.epg_logo ? '1' : '' };
+                })
+            }, function(r) {
+                if (all !== channels)
+                    return; /* another playlist was loaded */
+                chGrid.stopEditing();
+                Ext.each(r.matches, function(m) {
+                    epg_assign(channels[m.idx], m.tvg_id, m.epg_name, m.tvg_logo);
+                });
+                if (r.matched)
+                    dirty = true;
+                chStore.reload();
+                status_set(String.format(
+                    _('EPG matched for {0} of {1} channels ({2} by a similar name, check them).'),
+                    r.matched, r.total, r.fuzzy));
+            }, function(r) {
+                status_set('');
+                error(r.error);
+            });
+        }
 
         var startNumber = new Ext.form.NumberField({
             width: 60,
@@ -350,6 +491,12 @@ tvheadend.m3umanager = function(panel, index)
                         dirty = channels.length > 0;
                         chStore.reload();
                     }
+                }, '-', {
+                    text: _('Auto-Match EPG'),
+                    iconCls: 'find',
+                    tooltip: _('Find the EPG ID (and the missing logo) of the included channels ' +
+                               'by name in the loaded EPG grabber channels'),
+                    handler: automatch
                 }, '->', search
             ],
             bbar: paging,
@@ -372,8 +519,13 @@ tvheadend.m3umanager = function(panel, index)
                       editor: new Ext.form.TextField({ selectOnFocus: true }) },
                     { header: _('Group'), dataIndex: 'group', width: 130,
                       renderer: encode },
-                    { header: _('EPG ID'), dataIndex: 'tvg_id', width: 110,
-                      renderer: encode },
+                    { header: _('EPG ID'), dataIndex: 'tvg_id', width: 160,
+                      renderer: function(v, meta, r) {
+                          if (r.get('epg_name'))
+                              meta.attr = 'title="' + encode(r.get('epg_name')) + '"';
+                          return encode(v);
+                      },
+                      editor: epgCombo },
                     { id: 'm3um_url', header: _('URL'), dataIndex: 'url',
                       renderer: encode }
                 ]
@@ -450,6 +602,7 @@ tvheadend.m3umanager = function(panel, index)
                     custom.setValue(r.custom_pattern || '');
                     template_changed();
                 }
+                otaEpg.setValue(!!r.ota_epg);
                 if (name)
                     filename.setValue(name);
                 saved.setValue('');
@@ -462,11 +615,17 @@ tvheadend.m3umanager = function(panel, index)
                     msg += ' ' + String.format(
                         _('{0} entries with an unsupported URL were skipped.'),
                         r.unsupported);
+                if (r.vod)
+                    msg += ' ' + String.format(
+                        _('{0} VOD entries were skipped.'), r.vod);
                 if (r.blocked)
                     msg += ' ' + String.format(
                         _('{0} pipe:// or file:// entries from the remote playlist were blocked.'),
                         r.blocked);
                 status_set(msg);
+            }, function(r) {
+                status_set('');
+                error(r.error);
             });
         }
 
@@ -507,6 +666,12 @@ tvheadend.m3umanager = function(panel, index)
         function template_changed() {
             custom.setDisabled(template.getValue() !== 'custom');
         }
+
+        var otaEpg = new Ext.form.Checkbox({
+            fieldLabel: _('OTA EPG scan'),
+            boxLabel: _('Allow (not recommended: the scan opens the streams and ' +
+                        'uses up the connection limit of the provider)')
+        });
 
         var filename = new Ext.form.TextField({
             fieldLabel: _('Output filename'),
@@ -568,6 +733,7 @@ tvheadend.m3umanager = function(panel, index)
                 pipe_template: template.getValue(),
                 custom_pattern: custom.getValue(),
                 start_chno: startNumber.getValue() || 0,
+                ota_epg: otaEpg.getValue() ? 1 : 0,
                 overwrite: overwrite ? 1 : 0,
                 channels: list
             }, function(r) {
@@ -597,11 +763,11 @@ tvheadend.m3umanager = function(panel, index)
 
         var outputPanel = new Ext.form.FormPanel({
             region: 'south',
-            height: 195,
+            height: 222,
             frame: true,
             labelWidth: 110,
             title: _('Output'),
-            items: [template, custom, filename, {
+            items: [template, custom, otaEpg, filename, {
                 xtype: 'button',
                 text: _('Save Pipe M3U'),
                 iconCls: 'save',
