@@ -41,6 +41,14 @@ profile_builders_queue profile_builders;
 struct profile_entry_queue profiles;
 static LIST_HEAD(,profile_chain) profile_chains;
 
+/* Maximum amount of the payload waiting for the sharer thread */
+#define PROFILE_QUEUE_MAX_SIZE (32*1024*1024)
+
+/* Detached sharer threads, see profile_sharer_destroy() */
+static tvh_mutex_t profile_detached_mutex;
+static tvh_cond_t  profile_detached_cond;
+static int         profile_detached;
+
 static profile_t *profile_default;
 
 /*
@@ -627,7 +635,7 @@ profile_get_htsp_list(htsmsg_t *array, htsmsg_t *filter)
 }
 
 /*
- *
+ * prsh_lock must be held
  */
 static void
 profile_deliver(profile_chain_t *prch, streaming_message_t *sm)
@@ -649,19 +657,30 @@ profile_deliver(profile_chain_t *prch, streaming_message_t *sm)
 }
 
 /*
- *
+ * Elect new master, prsh_lock must be held
  */
 static void
-profile_input(void *opaque, streaming_message_t *sm)
+profile_sharer_elect(profile_sharer_t *prsh)
 {
-  profile_chain_t *prch = opaque, *prch2;
-  profile_sharer_t *prsh = prch->prch_sharer;
+  profile_chain_t *prch;
 
-  if (prsh == NULL) {
-    streaming_msg_free(sm);
-    return;
-  }
+  LIST_FOREACH(prch, &prsh->prsh_chains, prch_sharer_link)
+    if (!prch->prch_stop)
+      break;
+  prsh->prsh_master = prch;
+}
 
+/*
+ * Process one input message, prsh_lock must be held.
+ *
+ * Returns the message when it has to be passed to the shared pipeline.
+ * The caller must release prsh_lock for this, because the pipeline might
+ * block for a long time and its output ends in profile_sharer_input().
+ */
+static streaming_message_t *
+profile_input_locked(profile_sharer_t *prsh, profile_chain_t *prch,
+                     streaming_message_t *sm)
+{
   if (sm->sm_type == SMT_START) {
     if (!prsh->prsh_master)
       prsh->prsh_master = prch;
@@ -671,18 +690,11 @@ profile_input(void *opaque, streaming_message_t *sm)
   if (prch == prsh->prsh_master) {
     if (sm->sm_type == SMT_STOP) {
       prch->prch_stop = 1;
-      /* elect new master */
-      prsh->prsh_master = NULL;
-      LIST_FOREACH(prch2, &prsh->prsh_chains, prch_sharer_link)
-        if (!prch2->prch_stop) {
-          prsh->prsh_master = prch2;
-          break;
-        }
+      profile_sharer_elect(prsh);
       if (prsh->prsh_master)
         goto direct;
     }
-    streaming_target_deliver(prch->prch_share, sm);
-    return;
+    return sm;
   }
 
   if (sm->sm_type == SMT_STOP) {
@@ -694,11 +706,35 @@ profile_input(void *opaque, streaming_message_t *sm)
     sm = NULL;
   } else if (sm->sm_type == SMT_PACKET || sm->sm_type == SMT_MPEGTS) {
     streaming_msg_free(sm);
-    return;
+    return NULL;
   }
 
 direct:
   profile_deliver(prch, sm);
+  return NULL;
+}
+
+/*
+ * Direct input (no queue)
+ */
+static void
+profile_input(void *opaque, streaming_message_t *sm)
+{
+  profile_chain_t *prch = opaque;
+  profile_sharer_t *prsh = prch->prch_sharer;
+  streaming_target_t *share;
+
+  if (prsh == NULL) {
+    streaming_msg_free(sm);
+    return;
+  }
+
+  share = prch->prch_share;
+  tvh_mutex_lock(&prsh->prsh_lock);
+  sm = profile_input_locked(prsh, prch, sm);
+  tvh_mutex_unlock(&prsh->prsh_lock);
+  if (sm)
+    streaming_target_deliver(share, sm);
 }
 
 static htsmsg_t *
@@ -720,23 +756,83 @@ static streaming_ops_t profile_input_ops = {
 /*
  *
  */
+static size_t
+profile_message_size(streaming_message_t *sm)
+{
+  if (sm->sm_type == SMT_PACKET) {
+    th_pkt_t *pkt = sm->sm_data;
+    return pkt && pkt->pkt_payload ? pktbuf_len(pkt->pkt_payload) : 0;
+  }
+  if (sm->sm_type == SMT_MPEGTS)
+    return sm->sm_data ? pktbuf_len((pktbuf_t *)sm->sm_data) : 0;
+  return 0;
+}
+
+/*
+ * Remove the first message from the queue, prsh_queue_mutex must be held
+ */
+static void
+profile_queue_remove(profile_sharer_t *prsh, profile_sharer_message_t *psm)
+{
+  TAILQ_REMOVE(&prsh->prsh_queue, psm, psm_link);
+  prsh->prsh_queue_size -= profile_message_size(psm->psm_sm);
+}
+
+/*
+ * Queue size protection - returns true when the data must be dropped.
+ * The input (service) is never blocked by a slow or hung transcoder, so
+ * the queue might grow without any limit. The control messages are always
+ * queued.
+ */
+static int
+profile_queue_overflow(profile_sharer_t *prsh, streaming_message_t *sm)
+{
+  if (sm->sm_type != SMT_PACKET && sm->sm_type != SMT_MPEGTS)
+    return 0;
+  if (prsh->prsh_queue_dropped) {
+    if (prsh->prsh_queue_size > PROFILE_QUEUE_MAX_SIZE / 2) {
+      prsh->prsh_queue_dropped++;
+      return 1;
+    }
+    tvhwarn(LS_PROFILE, "stream processing recovered, %u packets dropped",
+            prsh->prsh_queue_dropped);
+    prsh->prsh_queue_dropped = 0;
+  } else if (prsh->prsh_queue_size > PROFILE_QUEUE_MAX_SIZE) {
+    tvherror(LS_PROFILE, "stream processing (transcoder) is stalled or too "
+                         "slow, dropping packets");
+    prsh->prsh_queue_dropped = 1;
+    return 1;
+  }
+  return 0;
+}
+
+/*
+ *
+ */
 static void
 profile_input_queue(void *opaque, streaming_message_t *sm)
 {
   profile_chain_t *prch = opaque;
   profile_sharer_t *prsh = prch->prch_sharer;
-  profile_sharer_message_t *psm = malloc(sizeof(*psm));
-  psm->psm_prch = prch;
-  psm->psm_sm = sm;
-  tvh_mutex_lock(&prsh->prsh_queue_mutex);
-  if (prsh->prsh_queue_run) {
-    TAILQ_INSERT_TAIL(&prsh->prsh_queue, psm, psm_link);
-    tvh_cond_signal(&prsh->prsh_queue_cond, 0);
-  } else {
+  profile_sharer_message_t *psm;
+
+  if (prsh == NULL) {
     streaming_msg_free(sm);
-    free(psm);
+    return;
+  }
+
+  tvh_mutex_lock(&prsh->prsh_queue_mutex);
+  if (prsh->prsh_queue_run && !profile_queue_overflow(prsh, sm)) {
+    psm = malloc(sizeof(*psm));
+    psm->psm_prch = prch;
+    psm->psm_sm = sm;
+    TAILQ_INSERT_TAIL(&prsh->prsh_queue, psm, psm_link);
+    prsh->prsh_queue_size += profile_message_size(sm);
+    tvh_cond_signal(&prsh->prsh_queue_cond, 0);
+    sm = NULL;
   }
   tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+  streaming_msg_free(sm);
 }
 
 static htsmsg_t *
@@ -795,6 +891,7 @@ profile_sharer_input(void *opaque, streaming_message_t *sm)
   profile_sharer_t *prsh = opaque;
   profile_chain_t *prch, *next, *run = NULL;
 
+  tvh_mutex_lock(&prsh->prsh_lock);
   if (sm->sm_type == SMT_STOP) {
     if (prsh->prsh_start_msg)
       streaming_start_unref(prsh->prsh_start_msg);
@@ -829,6 +926,7 @@ profile_sharer_input(void *opaque, streaming_message_t *sm)
     profile_sharer_deliver(run, sm);
   else
     streaming_msg_free(sm);
+  tvh_mutex_unlock(&prsh->prsh_lock);
 }
 
 static htsmsg_t *
@@ -856,7 +954,7 @@ profile_sharer_find(profile_chain_t *prch)
   LIST_FOREACH(prch2, &profile_chains, prch_link) {
     if (prch2->prch_id != prch->prch_id)
       continue;
-    if (prch2 == prch)
+    if (prch2 == prch || prch2->prch_sharer == NULL)
       continue;
     if (prch2->prch_can_share && prch2->prch_can_share(prch2, prch)) {
       prsh = prch2->prch_sharer;
@@ -866,6 +964,7 @@ profile_sharer_find(profile_chain_t *prch)
   if (!prsh) {
     prsh = calloc(1, sizeof(*prsh));
     prsh->prsh_do_queue = do_queue;
+    tvh_mutex_init(&prsh->prsh_lock, NULL);
     tvh_mutex_init(&prsh->prsh_queue_mutex, NULL);
     tvh_cond_init(&prsh->prsh_queue_cond, 1);
     TAILQ_INIT(&prsh->prsh_queue);
@@ -876,33 +975,85 @@ profile_sharer_find(profile_chain_t *prch)
 }
 
 /*
- *
+ * Free the sharer - no chains and no thread may use it
+ */
+static void
+profile_sharer_free(profile_sharer_t *prsh)
+{
+  profile_sharer_message_t *psm;
+
+  while ((psm = TAILQ_FIRST(&prsh->prsh_queue)) != NULL) {
+    TAILQ_REMOVE(&prsh->prsh_queue, psm, psm_link);
+    streaming_msg_free(psm->psm_sm);
+    free(psm);
+  }
+  if (prsh->prsh_tsfix)
+    tsfix_destroy(prsh->prsh_tsfix);
+#if ENABLE_LIBAV
+  if (prsh->prsh_transcoder)
+    transcoder_destroy(prsh->prsh_transcoder);
+#endif
+  if (prsh->prsh_start_msg)
+    streaming_start_unref(prsh->prsh_start_msg);
+  tvh_cond_destroy(&prsh->prsh_queue_cond);
+  tvh_mutex_destroy(&prsh->prsh_queue_mutex);
+  tvh_mutex_destroy(&prsh->prsh_lock);
+  free(prsh);
+}
+
+/*
+ * The thread owns the sharer when prsh_queue_run is cleared
  */
 static void *
 profile_sharer_thread(void *aux)
 {
   profile_sharer_t *prsh = aux;
   profile_sharer_message_t *psm;
-  int run = 1;
+  profile_chain_t *prch;
+  streaming_message_t *sm;
 
-  while (run) {
-    tvh_mutex_lock(&prsh->prsh_queue_mutex);
-    run = prsh->prsh_queue_run;
+  tvh_mutex_lock(&prsh->prsh_queue_mutex);
+  while (prsh->prsh_queue_run) {
     psm = TAILQ_FIRST(&prsh->prsh_queue);
-    if (run && psm == NULL) {
+    if (psm == NULL) {
       tvh_cond_wait(&prsh->prsh_queue_cond, &prsh->prsh_queue_mutex);
-      run = prsh->prsh_queue_run;
-      psm = TAILQ_FIRST(&prsh->prsh_queue);
+      continue;
     }
-    if (run && psm) {
-      if (psm) {
-        profile_input(psm->psm_prch, psm->psm_sm);
-        TAILQ_REMOVE(&prsh->prsh_queue, psm, psm_link);
-        free(psm);
-      }
-    }
+    profile_queue_remove(prsh, psm);
+    prsh->prsh_queue_prch = psm->psm_prch;
     tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+
+    sm = psm->psm_sm;
+    free(psm);
+
+    tvh_mutex_lock(&prsh->prsh_lock);
+    /* the chain might have been closed in the meantime */
+    tvh_mutex_lock(&prsh->prsh_queue_mutex);
+    prch = prsh->prsh_queue_prch;
+    prsh->prsh_queue_prch = NULL;
+    tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+    if (prch) {
+      sm = profile_input_locked(prsh, prch, sm);
+    } else {
+      streaming_msg_free(sm);
+      sm = NULL;
+    }
+    tvh_mutex_unlock(&prsh->prsh_lock);
+
+    /* no locks here - this call might take a long time or even hang */
+    if (sm)
+      streaming_target_deliver(prsh->prsh_tsfix, sm);
+
+    tvh_mutex_lock(&prsh->prsh_queue_mutex);
   }
+  tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+
+  profile_sharer_free(prsh);
+
+  tvh_mutex_lock(&profile_detached_mutex);
+  profile_detached--;
+  tvh_cond_signal(&profile_detached_cond, 1);
+  tvh_mutex_unlock(&profile_detached_mutex);
   return NULL;
 }
 
@@ -937,80 +1088,77 @@ profile_sharer_create(profile_sharer_t *prsh,
                       streaming_target_t *dst)
 {
   prch->prch_post_share = dst;
-  tvh_mutex_lock(&prsh->prsh_queue_mutex);
+  tvh_mutex_lock(&prsh->prsh_lock);
   prch->prch_ts_delta = LIST_EMPTY(&prsh->prsh_chains) ? 0 : PTS_UNSET;
   LIST_INSERT_HEAD(&prsh->prsh_chains, prch, prch_sharer_link);
   prch->prch_sharer = prsh;
   if (!prsh->prsh_master)
     prsh->prsh_master = prch;
-  tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+  tvh_mutex_unlock(&prsh->prsh_lock);
   return 0;
 }
 
 /*
+ * Disconnect the chain from the sharer. Nothing is delivered to the chain
+ * output when this function returns.
  *
+ * This is called with global_lock held, so it must not wait for the shared
+ * pipeline: a hung hardware encoder (there are no timeouts in the libraries)
+ * would block whole tvheadend. The thread is detached instead and it
+ * destroys the pipeline on its own.
  */
 static void
 profile_sharer_destroy(profile_chain_t *prch)
 {
   profile_sharer_t *prsh = prch->prch_sharer;
   profile_sharer_message_t *psm, *psm2;
+  int last, count;
 
   if (prsh == NULL)
     return;
+
+  tvh_mutex_lock(&prsh->prsh_lock);
   LIST_REMOVE(prch, prch_sharer_link);
-  if (LIST_EMPTY(&prsh->prsh_chains)) {
-    if (prsh->prsh_queue_run) {
-      tvh_mutex_lock(&prsh->prsh_queue_mutex);
-      prsh->prsh_queue_run = 0;
-      tvh_cond_signal(&prsh->prsh_queue_cond, 0);
-	    prch->prch_sharer = NULL;
-      prch->prch_post_share = NULL;
-      tvh_mutex_unlock(&prsh->prsh_queue_mutex);
-      pthread_join(prsh->prsh_queue_thread, NULL);
-      while ((psm = TAILQ_FIRST(&prsh->prsh_queue)) != NULL) {
-        streaming_msg_free(psm->psm_sm);
-        TAILQ_REMOVE(&prsh->prsh_queue, psm, psm_link);
-        free(psm);
-      }
-    }
-    if (prsh->prsh_tsfix)
-      tsfix_destroy(prsh->prsh_tsfix);
-#if ENABLE_LIBAV
-    if (prsh->prsh_transcoder)
-      transcoder_destroy(prsh->prsh_transcoder);
-#endif
-    if (prsh->prsh_start_msg)
-      streaming_start_unref(prsh->prsh_start_msg);
-    free(prsh);
-  } else {
-    if (prsh->prsh_queue_run) {
-      tvh_mutex_lock(&prsh->prsh_queue_mutex);
-      for (psm = TAILQ_FIRST(&prsh->prsh_queue); psm; psm = psm2) {
-        psm2 = TAILQ_NEXT(psm, psm_link);
-        if (psm->psm_prch != prch) continue;
-        if (psm->psm_sm->sm_type == SMT_PACKET ||
-            psm->psm_sm->sm_type == SMT_MPEGTS)
-          streaming_msg_free(psm->psm_sm);
-        else
-          profile_input(psm->psm_prch, psm->psm_sm);
-        TAILQ_REMOVE(&prsh->prsh_queue, psm, psm_link);
-        free(psm);
-      }
-      prch->prch_sharer = NULL;
-      prch->prch_post_share = NULL;
-      if (prsh->prsh_master == prch)
-        prsh->prsh_master = NULL;
-      tvh_mutex_unlock(&prsh->prsh_queue_mutex);
-    } else {
-      tvh_mutex_lock(&prsh->prsh_queue_mutex);
-      prch->prch_sharer = NULL;
-      prch->prch_post_share = NULL;
-      if (prsh->prsh_master == prch)
-        prsh->prsh_master = NULL;
-      tvh_mutex_unlock(&prsh->prsh_queue_mutex);
-	  } 
+  prch->prch_sharer = NULL;
+  prch->prch_post_share = NULL;
+  if (prsh->prsh_master == prch)
+    profile_sharer_elect(prsh);
+  last = LIST_EMPTY(&prsh->prsh_chains);
+
+  tvh_mutex_lock(&prsh->prsh_queue_mutex);
+  for (psm = TAILQ_FIRST(&prsh->prsh_queue); psm; psm = psm2) {
+    psm2 = TAILQ_NEXT(psm, psm_link);
+    if (psm->psm_prch != prch) continue;
+    profile_queue_remove(prsh, psm);
+    streaming_msg_free(psm->psm_sm);
+    free(psm);
   }
+  if (prsh->prsh_queue_prch == prch)
+    prsh->prsh_queue_prch = NULL;
+  tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+  tvh_mutex_unlock(&prsh->prsh_lock);
+
+  if (!last)
+    return;
+
+  if (!prsh->prsh_queue_run) {
+    profile_sharer_free(prsh);
+    return;
+  }
+
+  tvh_mutex_lock(&profile_detached_mutex);
+  count = ++profile_detached;
+  tvh_mutex_unlock(&profile_detached_mutex);
+  if (count > 3)
+    tvhwarn(LS_PROFILE, "%d closed streams are still being processed "
+                        "(hung transcoder?)", count);
+
+  tvh_mutex_lock(&prsh->prsh_queue_mutex);
+  pthread_detach(prsh->prsh_queue_thread);
+  prsh->prsh_queue_run = 0;
+  tvh_cond_signal(&prsh->prsh_queue_cond, 0);
+  tvh_mutex_unlock(&prsh->prsh_queue_mutex);
+  /* prsh is owned by the thread now */
 }
 
 /*
@@ -2582,11 +2730,13 @@ profile_transcode_work(profile_chain_t *prch,
   const char *profiles[AVMEDIA_TYPE_NB] = { NULL };
   const char *src_codecs[AVMEDIA_TYPE_NB] = { NULL };
 
+  /* this must be set before the sharer is created, otherwise the transcoder
+     runs directly in the input thread with s_stream_mutex held */
+  prch->prch_can_share = profile_transcode_can_share;
+
   prsh = profile_sharer_find(prch);
   if (!prsh)
     goto fail;
-
-  prch->prch_can_share = profile_transcode_can_share;
 
   profiles[AVMEDIA_TYPE_VIDEO] = pro->pro_vcodec ?: "";
   profiles[AVMEDIA_TYPE_AUDIO] = pro->pro_acodec ?: "";
@@ -2732,6 +2882,8 @@ profile_init(void)
   LIST_INIT(&profile_builders);
   TAILQ_INIT(&profiles);
   LIST_INIT(&profile_chains);
+  tvh_mutex_init(&profile_detached_mutex, NULL);
+  tvh_cond_init(&profile_detached_cond, 1);
 
   profile_register(&profile_mpegts_pass_class, profile_mpegts_pass_builder);
   profile_register(&profile_mpegts_spawn_class, profile_mpegts_spawn_builder);
@@ -2818,6 +2970,15 @@ profile_done(void)
 {
   profile_t *pro;
   profile_build_t *pb;
+  int64_t limit = getfastmonoclock() + sec2mono(5);
+
+  /* the codecs are going to be released, wait for the detached threads */
+  tvh_mutex_lock(&profile_detached_mutex);
+  while (profile_detached > 0 && getfastmonoclock() < limit)
+    tvh_cond_timedwait(&profile_detached_cond, &profile_detached_mutex, limit);
+  if (profile_detached > 0)
+    tvherror(LS_PROFILE, "%d transcoder(s) did not finish", profile_detached);
+  tvh_mutex_unlock(&profile_detached_mutex);
 
   tvh_mutex_lock(&global_lock);
   profile_default = NULL;

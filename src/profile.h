@@ -149,12 +149,26 @@ typedef struct profile_sharer_message {
 } profile_sharer_message_t;
 
 typedef struct profile_sharer {
-  uint32_t                  prsh_do_queue: 1;
-  uint32_t                  prsh_queue_run: 1;
+  /*
+   * prsh_lock protects the list of chains, the master, the start message
+   * and the sharer related members of the chains. It is held while the
+   * output is delivered to the chains, but NEVER while the shared pipeline
+   * (tsfix, transcoder) is running.
+   *
+   * prsh_queue_mutex protects the prsh_queue* members only.
+   *
+   * Lock order: global_lock -> s_stream_mutex -> prsh_lock -> prsh_queue_mutex
+   */
+  tvh_mutex_t               prsh_lock;
+  int                       prsh_do_queue;
+  int                       prsh_queue_run;
   pthread_t                 prsh_queue_thread;
   tvh_mutex_t               prsh_queue_mutex;
   tvh_cond_t                prsh_queue_cond;
   TAILQ_HEAD(,profile_sharer_message) prsh_queue;
+  size_t                    prsh_queue_size;    /* payload bytes */
+  uint32_t                  prsh_queue_dropped; /* != 0 - overflow */
+  struct profile_chain     *prsh_queue_prch;    /* chain in process */
   streaming_target_t        prsh_input;
   LIST_HEAD(,profile_chain) prsh_chains;
   struct profile_chain     *prsh_master;
