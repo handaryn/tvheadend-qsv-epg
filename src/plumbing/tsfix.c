@@ -24,6 +24,13 @@
 #define REF_ERROR    1
 #define REF_DROP     2
 
+/*
+ * Backlog limits. The packets are waiting for the reference clock (first video
+ * key frame) which might never come. Only the last two seconds are used.
+ */
+#define BACKLOG_MAX_PACKETS 10000
+#define BACKLOG_MAX_SIZE    (32*1024*1024)
+
 LIST_HEAD(tfstream_list, tfstream);
 
 /**
@@ -76,8 +83,50 @@ typedef struct tsfix {
 
   struct th_pktref_queue tf_ptsq;
   struct th_pktref_queue tf_backlog;
+  int tf_backlog_packets;
+  size_t tf_backlog_size;
 
 } tsfix_t;
+
+
+/**
+ *
+ */
+static inline size_t
+tsfix_pkt_size(th_pkt_t *pkt)
+{
+  return pkt->pkt_payload ? pktbuf_len(pkt->pkt_payload) : 0;
+}
+
+static void
+tsfix_backlog_clear(tsfix_t *tf)
+{
+  pktref_clear_queue(&tf->tf_backlog);
+  tf->tf_backlog_packets = 0;
+  tf->tf_backlog_size = 0;
+}
+
+static th_pkt_t *
+tsfix_backlog_get(tsfix_t *tf)
+{
+  th_pkt_t *pkt = pktref_get_first(&tf->tf_backlog);
+  if (pkt) {
+    tf->tf_backlog_packets--;
+    tf->tf_backlog_size -= tsfix_pkt_size(pkt);
+  }
+  return pkt;
+}
+
+static void
+tsfix_backlog_add(tsfix_t *tf, th_pkt_t *pkt)
+{
+  pktref_enqueue(&tf->tf_backlog, pkt);
+  tf->tf_backlog_packets++;
+  tf->tf_backlog_size += tsfix_pkt_size(pkt);
+  while (tf->tf_backlog_packets > BACKLOG_MAX_PACKETS ||
+         tf->tf_backlog_size > BACKLOG_MAX_SIZE)
+    pkt_ref_dec(tsfix_backlog_get(tf));
+}
 
 
 /**
@@ -181,7 +230,7 @@ tsfix_destroy_streams(tsfix_t *tf)
 {
   tfstream_t *tfs;
   pktref_clear_queue(&tf->tf_ptsq);
-  pktref_clear_queue(&tf->tf_backlog);
+  tsfix_backlog_clear(tf);
   while((tfs = LIST_FIRST(&tf->tf_streams)) != NULL) {
     LIST_REMOVE(tfs, tfs_link);
     free(tfs);
@@ -296,7 +345,7 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
     if (backlog) {
       if (pkt->pkt_dts != PTS_UNSET)
         tfs->tfs_seen = 1;
-      pktref_enqueue(&tf->tf_backlog, pkt);
+      tsfix_backlog_add(tf, pkt);
     } else
       pkt_ref_dec(pkt);
     return;
@@ -477,7 +526,7 @@ tsfix_backlog(tsfix_t *tf)
   tfstream_t *tfs;
   int r;
 
-  while((pkt = pktref_get_first(&tf->tf_backlog)) != NULL) {
+  while((pkt = tsfix_backlog_get(tf)) != NULL) {
     tfs = tfs_find(tf, pkt);
     if (txfix_need_to_update_ref(tf, tfs, pkt)) {
       r = tsfix_update_ref(tf, tfs, pkt);
@@ -669,6 +718,8 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
       tsfix_backlog(tf);
     } else {
       tvhtrace(LS_TSFIX, "reference clock set to %"PRId64" (dts %"PRId64" pcr %"PRId64" backlog %"PRId64")", tf->tf_tsref, pkt->pkt_dts, pkt->pkt_pcr, diff2);
+      /* never delivered, do not keep the packets until the stream ends */
+      tsfix_backlog_clear(tf);
     }
   } else if (txfix_need_to_update_ref(tf, tfs, pkt)) {
     r = tsfix_update_ref(tf, tfs, pkt);
@@ -789,6 +840,7 @@ tsfix_create(streaming_target_t *output)
   tsfix_t *tf = tvh_calloc(1, sizeof(tsfix_t));
 
   TAILQ_INIT(&tf->tf_ptsq);
+  TAILQ_INIT(&tf->tf_backlog);
 
   tf->tf_output = output;
   tf->tf_start_time = mclk();
