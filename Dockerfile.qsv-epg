@@ -92,7 +92,8 @@ COPY --from=builder /tvheadend/usr/local /usr/local
 COPY --from=comskip-builder /out/usr/local /usr/local
 
 # Fail the build (not the first recording) when a shared library is missing
-RUN ! ldd /usr/local/bin/comskip | grep 'not found'
+RUN ! ldd /usr/local/bin/comskip | grep 'not found' && \
+    ln -sf /usr/local/bin/comskip /usr/bin/comskip
 
 VOLUME ["/config", "/recordings"]
 ENTRYPOINT ["/usr/local/bin/tvheadend", "-c", "/config"]
