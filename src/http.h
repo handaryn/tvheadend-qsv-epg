@@ -58,6 +58,7 @@ typedef struct http_arg {
 #define HTTP_STATUS_NOT_MODIFIED    304
 #define HTTP_STATUS_USE_PROXY       305
 #define HTTP_STATUS_TMP_REDIR       307
+#define HTTP_STATUS_PERM_REDIR      308
 #define HTTP_STATUS_BAD_REQUEST     400
 #define HTTP_STATUS_UNAUTHORIZED    401
 #define HTTP_STATUS_PAYMENT         402
@@ -87,6 +88,17 @@ typedef struct http_arg {
 #define HTTP_STATUS_GATEWAY_TIMEOUT 504
 #define HTTP_STATUS_HTTP_VERSION    505
 #define HTTP_STATUS_OP_NOT_SUPPRT   551
+
+/* the codes followed by the http client (hc_handle_location) */
+static inline int http_status_is_redirect(int code)
+{
+  return code == HTTP_STATUS_MOVED ||
+         code == HTTP_STATUS_FOUND ||
+         code == HTTP_STATUS_SEE_OTHER ||
+         code == HTTP_STATUS_NOT_MODIFIED ||
+         code == HTTP_STATUS_TMP_REDIR ||
+         code == HTTP_STATUS_PERM_REDIR;
+}
 
 #define HTTP_AUTH_PLAIN             0
 #define HTTP_AUTH_DIGEST            1

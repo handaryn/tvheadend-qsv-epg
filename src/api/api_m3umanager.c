@@ -26,6 +26,7 @@
  * handler has no way to attach a message to a HTTP error status.
  */
 
+#define _GNU_SOURCE /* strcasestr */
 #include "tvheadend.h"
 #include "access.h"
 #include "api.h"
@@ -438,14 +439,6 @@ typedef struct m3um_fetch {
   char       *url;   /* final location */
 } m3um_fetch_t;
 
-/* the codes followed by hc_handle_location */
-static int
-m3um_fetch_redirect ( int code )
-{
-  return code == HTTP_STATUS_MOVED || code == HTTP_STATUS_FOUND ||
-         code == HTTP_STATUS_SEE_OTHER || code == HTTP_STATUS_NOT_MODIFIED;
-}
-
 static int
 m3um_fetch_received ( http_client_t *hc, void *data, size_t len )
 {
@@ -497,7 +490,7 @@ m3um_fetch_finish ( http_client_t *hc, int error )
 static int
 m3um_fetch_complete ( http_client_t *hc )
 {
-  if (!m3um_fetch_redirect(hc->hc_code) ||
+  if (!http_status_is_redirect(hc->hc_code) ||
       http_arg_get(&hc->hc_args, "Location") == NULL)
     m3um_fetch_finish(hc, 0);
   return 0;
@@ -507,7 +500,7 @@ static void
 m3um_fetch_closed ( http_client_t *hc, int err )
 {
   /* the old connection is closed (without error) when following a redirect */
-  if (err == 0 && m3um_fetch_redirect(hc->hc_code))
+  if (err == 0 && http_status_is_redirect(hc->hc_code))
     return;
   m3um_fetch_finish(hc, err ? err : ECONNRESET);
 }

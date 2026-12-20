@@ -99,13 +99,8 @@ download_fetch_complete(http_client_t *hc)
   const char *last_url = NULL;
   url_t u;
 
-  switch (hc->hc_code) {
-  case HTTP_STATUS_MOVED:
-  case HTTP_STATUS_FOUND:
-  case HTTP_STATUS_SEE_OTHER:
-  case HTTP_STATUS_NOT_MODIFIED:
+  if (http_status_is_redirect(hc->hc_code))
     return 0;
-  }
 
   urlinit(&u);
   if (!urlparse(dn->url, &u)) {

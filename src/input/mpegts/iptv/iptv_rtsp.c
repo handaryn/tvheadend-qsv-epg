@@ -101,10 +101,7 @@ iptv_rtsp_header ( http_client_t *hc )
   }
 
   if (hc->hc_cmd == RTSP_CMD_DESCRIBE && hc->hc_code != HTTP_STATUS_OK &&
-      !(hc->hc_code == HTTP_STATUS_MOVED ||
-      hc->hc_code == HTTP_STATUS_FOUND ||
-      hc->hc_code == HTTP_STATUS_SEE_OTHER ||
-      hc->hc_code == HTTP_STATUS_NOT_MODIFIED)) {
+      !http_status_is_redirect(hc->hc_code)) {
     tvherror(LS_IPTV, "DESCRIBE request returned an invalid error code (%d) for '%s', "
              "fall back to GET_PARAMETER in keep alive loop.", hc->hc_code, im->mm_iptv_url_raw);
     hc->hc_rtsp_keep_alive_cmd = RTSP_CMD_GET_PARAMETER;
@@ -121,10 +118,7 @@ iptv_rtsp_header ( http_client_t *hc )
       // Already active, most probably a keep-alive response
       break;
     }
-    if (hc->hc_code == HTTP_STATUS_MOVED ||
-        hc->hc_code == HTTP_STATUS_FOUND ||
-        hc->hc_code == HTTP_STATUS_SEE_OTHER ||
-        hc->hc_code == HTTP_STATUS_NOT_MODIFIED) {
+    if (http_status_is_redirect(hc->hc_code)) {
       // Redirect from RTSP server
       if (!hc->hc_handle_location) {
         tvherror(LS_IPTV, "received code %d from RTSP server but redirects disabled '%s'",

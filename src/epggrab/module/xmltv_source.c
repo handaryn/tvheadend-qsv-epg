@@ -321,15 +321,6 @@ typedef struct xs_http {
 } xs_http_t;
 
 static int
-xs_http_is_redirect ( int code )
-{
-  return code == HTTP_STATUS_MOVED ||
-         code == HTTP_STATUS_FOUND ||
-         code == HTTP_STATUS_SEE_OTHER ||
-         code == HTTP_STATUS_NOT_MODIFIED;
-}
-
-static int
 xs_http_data_received ( http_client_t *hc, void *data, size_t len )
 {
   xs_http_t *h = hc->hc_aux;
@@ -350,7 +341,7 @@ xs_http_data_complete ( http_client_t *hc )
 {
   xs_http_t *h = hc->hc_aux;
 
-  if (xs_http_is_redirect(hc->hc_code) &&
+  if (http_status_is_redirect(hc->hc_code) &&
       http_arg_get(&hc->hc_args, "Location") != NULL)
     return 0; /* handled by the http client (hc_handle_location) */
   tvh_mutex_lock(&h->lock);
@@ -369,7 +360,7 @@ xs_http_conn_closed ( http_client_t *hc, int err )
   xs_http_t *h = hc->hc_aux;
 
   /* the old connection is closed (without error) when following a redirect */
-  if (err == 0 && xs_http_is_redirect(hc->hc_code))
+  if (err == 0 && http_status_is_redirect(hc->hc_code))
     return;
   tvh_mutex_lock(&h->lock);
   if (!h->done) {
