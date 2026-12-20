@@ -350,7 +350,8 @@ xs_http_data_complete ( http_client_t *hc )
 {
   xs_http_t *h = hc->hc_aux;
 
-  if (xs_http_is_redirect(hc->hc_code))
+  if (xs_http_is_redirect(hc->hc_code) &&
+      http_arg_get(&hc->hc_args, "Location") != NULL)
     return 0; /* handled by the http client (hc_handle_location) */
   tvh_mutex_lock(&h->lock);
   if (!h->done) {
@@ -367,6 +368,9 @@ xs_http_conn_closed ( http_client_t *hc, int err )
 {
   xs_http_t *h = hc->hc_aux;
 
+  /* the old connection is closed (without error) when following a redirect */
+  if (err == 0 && xs_http_is_redirect(hc->hc_code))
+    return;
   tvh_mutex_lock(&h->lock);
   if (!h->done) {
     h->code = hc->hc_code;
@@ -384,7 +388,7 @@ xs_fetch_url ( const char *target, int64_t deadline, xs_buf_t *b,
   http_client_t *hc;
   xs_http_t h;
   url_t u;
-  int r = -1;
+  int r = -1, res;
 
   memset(&h, 0, sizeof(h));
   tvh_mutex_init(&h.lock, NULL);
@@ -422,25 +426,37 @@ xs_fetch_url ( const char *target, int64_t deadline, xs_buf_t *b,
       break;
     }
     tvh_cond_timedwait(&h.cond, &h.lock, mclk() + ms2mono(500));
+    if (h.done)
+      break;
+    /* TLS and redirect failures shut down the client without any callback */
+    tvh_mutex_unlock(&h.lock);
+    tvh_mutex_lock(&hc->hc_mutex);
+    res = hc->hc_shutdown ? hc->hc_result : 0;
+    tvh_mutex_unlock(&hc->hc_mutex);
+    tvh_mutex_lock(&h.lock);
+    if (res < 0) {
+      snprintf(err, errlen, "connection or TLS error: %s", strerror(-res));
+      break;
+    }
   }
   tvh_mutex_unlock(&h.lock);
 
-  /* no more callbacks after this call */
+  /* no more callbacks after this call (but it may invoke hc_conn_closed) */
   http_client_close(hc);
 
-  if (h.done) {
-    if (h.overflow) {
-      snprintf(err, errlen, "%s",
-               h.overflow == -EFBIG ? "data too large" : "out of memory");
-    } else if (h.code != HTTP_STATUS_OK) {
-      snprintf(err, errlen, "http error %d", h.code);
-    } else if (h.error) {
-      snprintf(err, errlen, "connection error: %s", strerror(h.error));
-    } else {
-      *b = h.buf;
-      memset(&h.buf, 0, sizeof(h.buf));
-      r = 0;
-    }
+  if (h.overflow) {
+    snprintf(err, errlen, "%s",
+             h.overflow == -EFBIG ? "data too large" : "out of memory");
+  } else if (err[0]) {
+    /* cancelled, timeout or failed (see above) */
+  } else if (h.error) {
+    snprintf(err, errlen, "connection error: %s", strerror(h.error));
+  } else if (h.code != HTTP_STATUS_OK) {
+    snprintf(err, errlen, "http error %d", h.code);
+  } else {
+    *b = h.buf;
+    memset(&h.buf, 0, sizeof(h.buf));
+    r = 0;
   }
 
 out:
