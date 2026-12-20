@@ -819,31 +819,37 @@ http_client_data_copy( http_client_t *hc, char *buf, size_t len )
   return 0;
 }
 
+/*
+ * The chunk payload is passed to the receiver as it arrives, hc_chunk holds
+ * only the chunk-size and trailer lines. The server may use any chunk size.
+ */
 static ssize_t
 http_client_data_chunked( http_client_t *hc, char *buf, size_t len, int *end )
 {
   size_t old = len, l, l2;
+  unsigned long long size;
   char *d, *s;
   int res;
 
   while (len > 0) {
     if (hc->hc_chunk_size) {
-      s = hc->hc_chunk;
-      l = len;
-      if (hc->hc_chunk_pos + l > hc->hc_chunk_size)
-        l = hc->hc_chunk_size - hc->hc_chunk_pos;
-      memcpy(s + hc->hc_chunk_pos, buf, l);
-      hc->hc_chunk_pos += l;
-      buf += l;
-      len -= l;
-      if (hc->hc_chunk_pos >= hc->hc_chunk_size) {
-        if (s[hc->hc_chunk_size - 2] != '\r' ||
-            s[hc->hc_chunk_size - 1] != '\n')
-          return -EIO;
-        res = http_client_data_copy(hc, hc->hc_chunk, hc->hc_chunk_size - 2);
+      l2 = hc->hc_chunk_size - 2; /* payload without CR-LF */
+      if (hc->hc_chunk_pos < l2) {
+        s = buf;
+        l = MIN(len, l2 - hc->hc_chunk_pos);
+        hc->hc_chunk_pos += l;
+        buf += l;
+        len -= l;
+        res = http_client_data_copy(hc, s, l);
         if (res < 0)
           return res;
-        hc->hc_chunk_size = hc->hc_chunk_pos = 0;
+      } else {
+        if (*buf != (hc->hc_chunk_pos == l2 ? '\r' : '\n'))
+          return -EIO;
+        buf++;
+        len--;
+        if (++hc->hc_chunk_pos == hc->hc_chunk_size)
+          hc->hc_chunk_size = hc->hc_chunk_pos = 0;
       }
       continue;
     }
@@ -883,20 +889,14 @@ http_client_data_chunked( http_client_t *hc, char *buf, size_t len, int *end )
     }
     if (!isxdigit((unsigned char)s[0]))
       return -EIO;
-    hc->hc_chunk_size = strtoull(s, NULL, 16);
-    if (hc->hc_chunk_size == 0) {
+    size = strtoull(s, NULL, 16);
+    if (size == 0) {
       hc->hc_chunk_trails = 1;
       continue;
     }
-    if (hc->hc_chunk_size > 256*1024) {
-      hc->hc_chunk_size = 0;
+    if (size > SIZE_MAX - 2) /* invalid, do not overflow */
       return -EMSGSIZE;
-    }
-    hc->hc_chunk_size += 2; /* CR-LF */
-    if (hc->hc_chunk_alloc < hc->hc_chunk_size) {
-      hc->hc_chunk = realloc(hc->hc_chunk, hc->hc_chunk_size + 1);
-      hc->hc_chunk_alloc = hc->hc_chunk_size;
-    }
+    hc->hc_chunk_size = size + 2; /* CR-LF */
   }
   return old;
 }
@@ -941,6 +941,7 @@ http_client_data_received( http_client_t *hc, char *buf, ssize_t len, int hdr )
     hc->hc_rpos = 0;
     hc->hc_in_data = 0;
   } else if (end) {
+    hc->hc_rpos = 0;
     hc->hc_in_data = 0;
   }
   if (l < len) {
