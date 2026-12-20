@@ -761,11 +761,7 @@ http_client_finish( http_client_t *hc )
   wcmd = TAILQ_FIRST(&hc->hc_wqueue);
   if (wcmd)
     http_client_cmd_destroy(hc, wcmd);
-  if (hc->hc_handle_location &&
-      (hc->hc_code == HTTP_STATUS_MOVED ||
-       hc->hc_code == HTTP_STATUS_FOUND ||
-       hc->hc_code == HTTP_STATUS_SEE_OTHER ||
-       hc->hc_code == HTTP_STATUS_NOT_MODIFIED)) {
+  if (hc->hc_handle_location && http_status_is_redirect(hc->hc_code)) {
     const char *p = http_arg_get(&hc->hc_args, "Location");
     if (p) {
       hc->hc_location = tvh_strdup(p);
