@@ -91,6 +91,8 @@ struct tvh_stream {
     tvh_sct_t type;
     TVHContext *context;
     int is_copy;
+    int es_width; // as seen by our parser
+    int es_height;
     SLIST_ENTRY(tvh_stream) link;
 };
 
@@ -157,6 +159,21 @@ struct tvh_context {
     int require_meta;
     int encoder_failed; // the encoder (not the stream handling) failed
     int encoder_errors; // consecutive encoder failures
+    // only for video: the frames the filter graph was opened for; taken from
+    // the decoded frame, the decoder context might be ahead of it (or wrong,
+    // the QSV decoders set the software pix_fmt there)
+    enum AVPixelFormat in_pix_fmt;
+    enum AVPixelFormat in_sw_pix_fmt;
+    int in_width; // 0 = nothing is opened
+    int in_height;
+    const void *in_frames; // hw frame pool, only to detect a change
+    // only for dedicated hw decoders (QSV)
+    int decoder_error; // last error of the decoder itself
+    int decoder_errors; // packets with an error since the last frame
+    int decoder_idle; // packets since the last frame
+    int decoder_frames; // got a frame from this decoder
+    int hw_pipeline_failed; // cannot use the decoded hw frames
+    int gh_notified;
     int64_t pts;
     // only for audio
     int64_t duration;
@@ -166,6 +183,7 @@ struct tvh_context {
     char *hw_accel_device;
     AVBufferRef *hw_device_ref;
     void *hw_accel_ictx;
+    enum AVPixelFormat hw_accel_ifmt; // who owns the decoder setup
     AVBufferRef *hw_device_octx;
 };
 

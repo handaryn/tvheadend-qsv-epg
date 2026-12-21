@@ -18,14 +18,27 @@
  */
 
 /*
- * Intel Quick Sync Video (oneVPL / libvpl) encode support.
+ * Intel Quick Sync Video (oneVPL / libvpl) decode, filter and encode support.
  *
- * Data flow for an encoder whose pix_fmt is AV_PIX_FMT_QSV:
+ * Zero-copy (hwaccel enabled, H.264 / HEVC / MPEG-2 input):
+ *
+ *   h264/hevc/mpeg2_qsv -> filter graph (vpp_qsv or nothing)
+ *                       -> h264/hevc/av1_qsv
+ *
+ * All parts use the same (cached) device. A QSV encoder only accepts surfaces
+ * from the pool it was opened with, so the filter graph is opened first and the
+ * encoder takes over the pool at its output: the pool of vpp_qsv, or the pool
+ * of the decoder when there is nothing to filter. The pools are created by
+ * libavcodec / libavfilter and die with the last reference (frame, filter
+ * graph, encoder, decoder).
+ *
+ * Everything else, including the fallback when the GPU cannot decode the
+ * stream:
  *
  *   decoder (sw or VAAPI) -> filter graph (deint/scale, hwdownload if
  *   needed, format=nv12) -> qsv_encode_upload_frame() -> h264/hevc/av1_qsv
  *
- * tvheadend opens the encoder *before* the filter graph is built, while the
+ * Here tvheadend opens the encoder *before* the filter graph is built, while the
  * QSV encoders need their hw_frames_ctx at avcodec_open2() time. Therefore
  * the QSV frame pool is created here (pre-open) and shared by the encoder
  * and the explicit upload, so every uploaded surface comes from the very
@@ -37,6 +50,13 @@
 
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
+
+#if defined(__has_include)
+#if __has_include(<mfxvideo.h>)
+#include <libavutil/hwcontext_qsv.h>
+#define TVHQSV_HAVE_MFX 1
+#endif
+#endif
 
 
 /* Fixed surface pool (hwcontext_qsv does not support dynamic pools).
@@ -110,6 +130,141 @@ unlock:
 }
 
 
+/* common =================================================================== */
+
+int
+qsv_is_codec(const AVCodec *avcodec)
+{
+    return avcodec && avcodec->wrapper_name &&
+           strcmp(avcodec->wrapper_name, "qsv") == 0;
+}
+
+
+/* decoding ================================================================= */
+
+const AVCodec *
+qsv_decode_find_decoder(enum AVCodecID codec_id)
+{
+    switch (codec_id) {
+        case AV_CODEC_ID_H264:
+            return avcodec_find_decoder_by_name("h264_qsv");
+        case AV_CODEC_ID_HEVC:
+            return avcodec_find_decoder_by_name("hevc_qsv");
+        case AV_CODEC_ID_MPEG2VIDEO:
+            return avcodec_find_decoder_by_name("mpeg2_qsv");
+        default:
+            return NULL;
+    }
+}
+
+
+int
+qsv_decode_open(AVCodecContext *avctx, int extra_hw_frames)
+{
+    TVHContext *ctx = avctx->opaque;
+    AVBufferRef *device_ref;
+
+    if (!(device_ref = tvhqsv_device_get(ctx->profile->device))) {
+        return AVERROR(ENODEV);
+    }
+    av_buffer_unref(&avctx->hw_device_ctx); // a repeated open
+    avctx->hw_device_ctx = device_ref; // ownership transferred
+
+    /* The decoder creates its frame pool (again for each change of the stream
+     * parameters) and adds this to the count requested by the driver. */
+    avctx->extra_hw_frames = MINMAX(extra_hw_frames, 0, QSV_POOL_SIZE_MAX);
+    avctx->pkt_timebase = av_make_q(1, 90000);
+    return 0;
+}
+
+
+/* called from get_format, sw_pix_fmt is the format of the surfaces */
+int
+qsv_decode_setup_context(AVCodecContext *avctx)
+{
+    if (!avctx->hw_device_ctx) {
+        return -1;
+    }
+    switch (avctx->sw_pix_fmt) {
+        case AV_PIX_FMT_NV12:
+        case AV_PIX_FMT_P010LE:
+            return 0;
+        default:
+            // 4:2:2, 4:4:4, 12-bit; vpp_qsv and the encoders do not take it
+            tvhwarn(LS_TRANSCODE, "qsv: no zero-copy for pix_fmt '%s'",
+                    av_get_pix_fmt_name(avctx->sw_pix_fmt) ?: "<unk>");
+            return -1;
+    }
+}
+
+
+void
+qsv_decode_close_context(AVCodecContext *avctx)
+{
+    /* the decoder holds its own references; this only drops ours */
+    av_buffer_unref(&avctx->hw_frames_ctx);
+    av_buffer_unref(&avctx->hw_device_ctx);
+}
+
+
+/* format of the surfaces for the encoder */
+static enum AVPixelFormat
+tvhqsv_encode_sw_format(AVCodecContext *avctx)
+{
+    TVHContext *ctx = avctx->opaque;
+    const AVPixFmtDescriptor *desc;
+
+    /* Auto-select 10-bit P010 for 10-bit HDR sources on HEVC / AV1 QSV */
+    if ((avctx->codec_id == AV_CODEC_ID_HEVC ||
+         avctx->codec_id == AV_CODEC_ID_AV1) &&
+        (desc = av_pix_fmt_desc_get(ctx->in_sw_pix_fmt)) &&
+        desc->comp[0].depth > 8) {
+        return AV_PIX_FMT_P010LE;
+    }
+    return QSV_SW_FORMAT;
+}
+
+
+int
+qsv_get_scale_filter(AVCodecContext *iavctx, AVCodecContext *oavctx,
+                     char *filter, size_t filter_len)
+{
+    snprintf(filter, filter_len, "vpp_qsv=w=%d:h=%d:format=%s",
+             oavctx->width, oavctx->height,
+             av_get_pix_fmt_name(oavctx->sw_pix_fmt));
+    return 0;
+}
+
+
+int
+qsv_get_deint_filter(AVCodecContext *avctx, char *filter, size_t filter_len)
+{
+    /* The sequence header says that there are no interlaced pictures. The
+     * decoder starts again (and the filters with it) when it is changed. */
+    if (avctx->field_order == AV_FIELD_PROGRESSIVE) {
+        return 0;
+    }
+    snprintf(filter, filter_len, "vpp_qsv=deinterlace=advanced:rate=frame");
+    return 0;
+}
+
+
+/* one vpp_qsv does everything in one pass (and needs only one pool) */
+void
+qsv_merge_filters(char *filter, size_t filter_len, char *filter2)
+{
+    static const char vpp[] = "vpp_qsv=";
+    size_t len = strlen(filter);
+
+    if (len && strncmp(filter2, vpp, sizeof(vpp) - 1) == 0 &&
+        len + strlen(filter2) - sizeof(vpp) + 3 <= filter_len) {
+        snprintf(filter + len, filter_len - len, ":%s",
+                 filter2 + sizeof(vpp) - 1);
+        *filter2 = '\0';
+    }
+}
+
+
 /* encoding ================================================================= */
 
 int
@@ -118,7 +273,7 @@ qsv_encode_setup_context(AVCodecContext *avctx)
     TVHContext *ctx = avctx->opaque;
     AVBufferRef *device_ref = NULL, *frames_ref = NULL;
     AVHWFramesContext *frames_ctx = NULL;
-    enum AVPixelFormat sw_fmt = QSV_SW_FORMAT;
+    enum AVPixelFormat sw_fmt = tvhqsv_encode_sw_format(avctx);
     int ret;
 
     if (avctx->width <= 0 || avctx->height <= 0) {
@@ -127,18 +282,15 @@ qsv_encode_setup_context(AVCodecContext *avctx)
         return AVERROR(EINVAL);
     }
 
-    /* Auto-select 10-bit P010 for 10-bit HDR sources on HEVC / AV1 QSV */
-    if (ctx && ctx->iavctx &&
-        (avctx->codec_id == AV_CODEC_ID_HEVC || avctx->codec_id == AV_CODEC_ID_AV1)) {
-        enum AVPixelFormat in_fmt =
-            ctx->iavctx->sw_pix_fmt != AV_PIX_FMT_NONE ?
-            ctx->iavctx->sw_pix_fmt : ctx->iavctx->pix_fmt;
-        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in_fmt);
-        if (desc && desc->comp[0].depth > 8) {
-            sw_fmt = AV_PIX_FMT_P010LE;
-            if (avctx->codec_id == AV_CODEC_ID_HEVC && avctx->profile <= 0)
-                avctx->profile = FF_PROFILE_HEVC_MAIN_10;
-        }
+    if (sw_fmt == AV_PIX_FMT_P010LE && avctx->codec_id == AV_CODEC_ID_HEVC &&
+        avctx->profile <= 0) {
+        avctx->profile = FF_PROFILE_HEVC_MAIN_10;
+    }
+    avctx->sw_pix_fmt = sw_fmt;
+
+    /* zero-copy: the pool comes from the filter graph, see below */
+    if (ctx->in_pix_fmt == AV_PIX_FMT_QSV) {
+        return 0;
     }
 
     if (!(device_ref = tvhqsv_device_get(ctx->profile->device))) {
@@ -178,7 +330,39 @@ qsv_encode_setup_context(AVCodecContext *avctx)
 
     av_buffer_unref(&avctx->hw_frames_ctx);
     avctx->hw_frames_ctx = frames_ref; // ownership transferred
-    avctx->sw_pix_fmt    = sw_fmt;
+    return 0;
+}
+
+
+/* zero-copy: take over the pool at the output of the filter graph */
+int
+qsv_encode_set_frames(AVCodecContext *avctx, AVBufferRef *hw_frames_ref)
+{
+    AVHWFramesContext *frames_ctx;
+
+    if (!hw_frames_ref) {
+        tvherror(LS_TRANSCODE, "qsv: no frame pool from the filter graph");
+        return AVERROR(EINVAL);
+    }
+    frames_ctx = (AVHWFramesContext *)hw_frames_ref->data;
+    if (frames_ctx->format    != AV_PIX_FMT_QSV ||
+        frames_ctx->sw_format != avctx->sw_pix_fmt ||
+        frames_ctx->width     <  avctx->width ||
+        frames_ctx->height    <  avctx->height) {
+        tvherror(LS_TRANSCODE, "qsv: unexpected frame pool %s/%s %dx%d",
+                 av_get_pix_fmt_name(frames_ctx->format) ?: "<unk>",
+                 av_get_pix_fmt_name(frames_ctx->sw_format) ?: "<unk>",
+                 frames_ctx->width, frames_ctx->height);
+        return AVERROR(EINVAL);
+    }
+    av_buffer_unref(&avctx->hw_frames_ctx);
+    if (!(avctx->hw_frames_ctx = av_buffer_ref(hw_frames_ref))) {
+        return AVERROR(ENOMEM);
+    }
+    tvhinfo(LS_TRANSCODE, "qsv: zero-copy %dx%d %s, pool with %d surfaces",
+            avctx->width, avctx->height,
+            av_get_pix_fmt_name(frames_ctx->sw_format),
+            frames_ctx->initial_pool_size);
     return 0;
 }
 
@@ -190,7 +374,22 @@ qsv_encode_upload_frame(AVCodecContext *avctx, AVFrame *avframe)
     int ret;
 
     if (avframe->format == AV_PIX_FMT_QSV) {
-        return 0; // already a QSV surface
+#if TVHQSV_HAVE_MFX
+        /* zero-copy: the decoder leaves the crop of its (aligned) pool in the
+           surface, the HEVC encoder would encode e.g. 1088 lines */
+        mfxFrameSurface1 *surface = (mfxFrameSurface1 *)avframe->data[3];
+        if (surface &&
+            (surface->Info.CropW != avframe->width ||
+             surface->Info.CropH != avframe->height) &&
+            avframe->width  <= surface->Info.Width &&
+            avframe->height <= surface->Info.Height) {
+            surface->Info.CropX = 0;
+            surface->Info.CropY = 0;
+            surface->Info.CropW = avframe->width;
+            surface->Info.CropH = avframe->height;
+        }
+#endif
+        return 0; // already a QSV surface, nothing to upload (zero-copy)
     }
     if (!avctx->hw_frames_ctx) {
         tvherror(LS_TRANSCODE, "qsv: upload without a frame pool");

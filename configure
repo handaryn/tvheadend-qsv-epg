@@ -752,6 +752,11 @@ static int test(void)
 #define TEST test' "$(${PKG_CONFIG} --cflags libavutil 2>/dev/null)"; then
         enable qsv
         enable hwaccels
+        # optional: the oneVPL headers (mfxFrameSurface1) for zero-copy,
+        # only the include path (FFmpeg links the library)
+        if ${PKG_CONFIG} --atleast-version 2.6 vpl 2>/dev/null; then
+          CFLAGS="$CFLAGS $(${PKG_CONFIG} --cflags-only-I vpl)"
+        fi
       elif enabled qsv; then
         die "qsv: FFmpeg QSV hwcontext (AV_HWDEVICE_TYPE_QSV) not found"
       fi

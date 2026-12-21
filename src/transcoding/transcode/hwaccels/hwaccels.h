@@ -29,6 +29,18 @@
 
 /* decoding ================================================================= */
 
+/* dedicated hw decoder for this encoder (QSV) or NULL */
+const AVCodec *
+hwaccels_decode_find_decoder(const AVCodec *oavcodec, enum AVCodecID codec_id);
+
+/* is this a decoder returned by hwaccels_decode_find_decoder()? */
+int
+hwaccels_decode_is_dedicated(const AVCodec *avcodec);
+
+/* called before a dedicated decoder is opened, may be called repeatedly */
+int
+hwaccels_decode_open(AVCodecContext *avctx, int extra_hw_frames);
+
 enum AVPixelFormat
 hwaccels_decode_get_format(AVCodecContext *avctx,
                            const enum AVPixelFormat *pix_fmts);
@@ -43,6 +55,12 @@ hwaccels_get_scale_filter(AVCodecContext *iavctx, AVCodecContext *oavctx,
 int
 hwaccels_get_deint_filter(AVCodecContext *avctx, char *filter, size_t filter_len);
 
+/* append the second filter to the first one when both can be done in one pass
+ * (the second one is cleared then) */
+void
+hwaccels_merge_filters(AVCodecContext *avctx, char *filter, size_t filter_len,
+                       char *filter2);
+
 int
 hwaccels_get_denoise_filter(AVCodecContext *avctx, int value, char *filter, size_t filter_len);
 
@@ -54,6 +72,10 @@ hwaccels_get_sharpness_filter(AVCodecContext *avctx, int value, char *filter, si
 
 int
 hwaccels_encode_setup_context(AVCodecContext *avctx, int low_power);
+
+/* use the hw frame pool of the filter graph (before the encoder is opened) */
+int
+hwaccels_encode_set_frames(AVCodecContext *avctx, AVBufferRef *hw_frames_ref);
 
 /* upload a software frame to the encoder's hw frame pool when the encoder
  * does not get hw frames from the filter graph (QSV); no-op otherwise */

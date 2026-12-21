@@ -42,7 +42,7 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
 {
     char download[48];
     char deint[8];
-    char hw_deint[64];
+    char hw_deint[128];
     char scale[24];
     char hw_scale[64];
     char upload[48];
@@ -56,9 +56,9 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
 #else
     enum AVPixelFormat out_pix_fmt = self->oavctx->pix_fmt;
 #endif
-    int ihw = _video_filters_hw_pix_fmt(self->iavctx->pix_fmt);
+    int ihw = _video_filters_hw_pix_fmt(self->in_pix_fmt);
     int ohw = _video_filters_hw_pix_fmt(out_pix_fmt);
-    int filter_scale = (self->iavctx->height != self->oavctx->height);
+    int filter_scale = (self->in_height != self->oavctx->height);
     int filter_deint = 0, filter_download = 0, filter_upload = 0;
 #if ENABLE_HWACCELS
     int filter_denoise = 0;
@@ -67,6 +67,18 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
 
     if (tvh_context_get_int_opt(opts, "tvh_filter_deint", &filter_deint)) {
         return -1;
+    }
+    // the QSV encoder takes the surfaces as they are, nothing is converted
+    // later (the size is fixed even when the stream is changed)
+    if (self->in_pix_fmt == AV_PIX_FMT_QSV && ohw &&
+        (self->in_width != self->oavctx->width ||
+         self->in_sw_pix_fmt != self->oavctx->sw_pix_fmt)) {
+        filter_scale = 1;
+    }
+    // the same for the explicit upload (the software frames)
+    if (!ohw && out_pix_fmt != self->oavctx->pix_fmt &&
+        self->in_width != self->oavctx->width) {
+        filter_scale = 1;
     }
 #if ENABLE_VAAPI
     filter_denoise = self->profile->filter_hw_denoise;
@@ -115,9 +127,15 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
             hwaccels_get_scale_filter(self->iavctx, self->oavctx, hw_scale, sizeof(hw_scale));
         }
         else {
-            // sw scale
-            if (str_snprintf(scale, sizeof(scale), "scale=w=-2:h=%d",
-                         self->oavctx->height)) {
+            // sw scale; the explicit upload (QSV) needs the exact encoder size
+            if (!ohw && out_pix_fmt != self->oavctx->pix_fmt) {
+                if (str_snprintf(scale, sizeof(scale), "scale=w=%d:h=%d",
+                                 self->oavctx->width, self->oavctx->height)) {
+                    return -1;
+                }
+            }
+            else if (str_snprintf(scale, sizeof(scale), "scale=w=-2:h=%d",
+                                  self->oavctx->height)) {
                 return -1;
             }
         }
@@ -154,6 +172,9 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
 #endif
 
 #if ENABLE_HWACCELS
+    if (hw_deint[0] && hw_scale[0]) {
+        hwaccels_merge_filters(self->iavctx, hw_deint, sizeof(hw_deint), hw_scale);
+    }
     // no filter required.
 #else
     if (deint[0] == '\0' && scale[0] == '\0') {
@@ -164,7 +185,7 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
     memset(download, 0, sizeof(download));
     if (filter_download &&
         str_snprintf(download, sizeof(download), "hwdownload,format=pix_fmts=%s",
-                     av_get_pix_fmt_name(self->iavctx->sw_pix_fmt))) {
+                     av_get_pix_fmt_name(self->in_sw_pix_fmt))) {
         return -1;
     }
 
@@ -185,6 +206,7 @@ _video_filters_get_filters(TVHContext *self, AVDictionary **opts, char **filters
         return -1;
     }
 
+    // note: str_join() skips the empty strings
     if (!(*filters = str_join(",", hw_deint, hw_scale, hw_denoise, hw_sharpness, download, deint, scale, upload, sw_format, NULL))) {
         return -1;
     }
@@ -205,6 +227,19 @@ tvh_video_context_open_decoder(TVHContext *self, AVDictionary **opts)
         self->iavctx->get_format = hwaccels_decode_get_format;
     }
     mystrset(&self->hw_accel_device, self->profile->device);
+    if (hwaccel && hwaccels_decode_is_dedicated(self->iavctx->codec)) {
+        // the surfaces might go directly to the encoder: the decoder pool must
+        // cover also the frames which the encoder holds
+        AVDictionary *oopts = NULL;
+        int extra = 0, ret;
+        if (!(ret = tvh_codec_profile_open(self->profile, &oopts))) {
+            ret = tvh_context_get_int_opt(&oopts, "tvh_hw_extra_frames", &extra);
+        }
+        av_dict_free(&oopts);
+        if (ret || (ret = hwaccels_decode_open(self->iavctx, extra))) {
+            return ret;
+        }
+    }
 #endif
     self->iavctx->time_base = av_make_q(1, 90000); // MPEG-TS uses a fixed timebase of 90kHz
     return 0;
@@ -218,6 +253,10 @@ tvh_video_context_notify_gh(TVHContext *self)
     /* the video packets might be delayed */
     th_pkt_t *pkt = NULL;
 
+    if (self->gh_notified) { // the decoder was replaced
+        return 0;
+    }
+    self->gh_notified = 1;
     pkt = pkt_alloc(self->stream->type, NULL, 0,
                     self->src_pkt->pkt_pts,
                     self->src_pkt->pkt_dts,
@@ -230,9 +269,42 @@ tvh_video_context_notify_gh(TVHContext *self)
 
 
 static int
+tvh_video_context_open_filters(TVHContext *self, AVDictionary **opts);
+
+
+/* The QSV decoders do not set the frame rate and the aspect ratio, use the
+   values from our parser. */
+static void
+tvh_video_context_stream_params(TVHContext *self)
+{
+    th_pkt_t *pkt = self->src_pkt;
+    AVRational sar = { 0, 1 };
+
+    if (pkt->pkt_duration > 1) {
+        av_reduce(&self->iavctx->framerate.num, &self->iavctx->framerate.den,
+                  90000, pkt->pkt_duration, INT_MAX);
+    }
+    if (pkt->v.pkt_aspect_num && pkt->v.pkt_aspect_den &&
+        self->stream->es_width > 0 && self->stream->es_height > 0) {
+        // display aspect ratio -> sample aspect ratio, with the size from
+        // which the parser calculated it (it might differ from the decoded
+        // size, e.g. it does not know the HEVC conformance window)
+        av_reduce(&sar.num, &sar.den,
+                  (int64_t)pkt->v.pkt_aspect_num * self->stream->es_height,
+                  (int64_t)pkt->v.pkt_aspect_den * self->stream->es_width, 65535);
+    }
+    self->iavctx->sample_aspect_ratio = sar;
+}
+
+
+static int
 tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
 {
     AVRational ticks_per_frame;
+    int zero_copy = 0;
+
+    avfilter_graph_free(&self->avfltgraph); // a failed open
+    self->iavfltctx = self->oavfltctx = NULL;
 
     if (tvh_context_get_int_opt(opts, "pix_fmt", &self->oavctx->pix_fmt) ||
         tvh_context_get_int_opt(opts, "width", &self->oavctx->width) ||
@@ -252,6 +324,11 @@ tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
         return -1;
     }
 #endif
+
+    if (self->in_pix_fmt == AV_PIX_FMT_QSV) {
+        zero_copy = self->oavctx->pix_fmt == AV_PIX_FMT_QSV;
+        tvh_video_context_stream_params(self);
+    }
 
     // Preserve HDR / BT.2020 / HLG / PQ color metadata on output encoder
     if (self->iavctx->color_primaries != AVCOL_PRI_UNSPECIFIED)
@@ -277,6 +354,18 @@ tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
     self->oavctx->gop_size *= 3;
 
     self->oavctx->sample_aspect_ratio = self->iavctx->sample_aspect_ratio;
+
+#if ENABLE_HWACCELS
+    if (zero_copy) {
+        // the encoder must be opened with the frame pool of the filter graph
+        int ret = tvh_video_context_open_filters(self, opts);
+        if (!ret) {
+            ret = hwaccels_encode_set_frames(self->oavctx,
+                      av_buffersink_get_hw_frames_ctx(self->oavfltctx));
+        }
+        return ret;
+    }
+#endif
     return 0;
 }
 
@@ -296,9 +385,9 @@ tvh_video_context_open_filters(TVHContext *self, AVDictionary **opts)
     memset(source_args, 0, sizeof(source_args));
     if (str_snprintf(source_args, sizeof(source_args),
             "video_size=%dx%d:pix_fmt=%s:time_base=%d/%d:pixel_aspect=%d/%d",
-            self->iavctx->width,
-            self->iavctx->height,
-            av_get_pix_fmt_name(self->iavctx->pix_fmt),
+            self->in_width,
+            self->in_height,
+            av_get_pix_fmt_name(self->in_pix_fmt),
             self->iavctx->time_base.num,
             self->iavctx->time_base.den,
             self->iavctx->sample_aspect_ratio.num,
@@ -334,6 +423,9 @@ tvh_video_context_open(TVHContext *self, TVHOpenPhase phase, AVDictionary **opts
         case OPEN_ENCODER:
             return tvh_video_context_open_encoder(self, opts);
         case OPEN_ENCODER_POST:
+            if (self->avfltgraph) { // already opened (zero-copy)
+                return 0;
+            }
             return tvh_video_context_open_filters(self, opts);
         default:
             break;
@@ -345,7 +437,11 @@ tvh_video_context_open(TVHContext *self, TVHOpenPhase phase, AVDictionary **opts
 static int
 tvh_video_context_encode(TVHContext *self, AVFrame *avframe)
 {
-    avframe->pts = avframe->best_effort_timestamp;
+    // zero-copy: the best effort timestamp was set before the filter graph;
+    // vpp_qsv may delay the frames and keeps only pts correct
+    if (self->in_pix_fmt != AV_PIX_FMT_QSV || avframe->pts == AV_NOPTS_VALUE) {
+        avframe->pts = avframe->best_effort_timestamp;
+    }
     if (avframe->pts <= self->pts) {
         tvh_context_log(self, LOG_WARNING,
                         "Invalid pts (%"PRId64") <= last (%"PRId64"), dropping frame",

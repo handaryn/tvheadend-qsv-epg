@@ -20,6 +20,11 @@
 
 #include "internals.h"
 
+#if ENABLE_HWACCELS
+#include "hwaccels/hwaccels.h"
+#endif
+
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 
 
@@ -28,6 +33,10 @@
 
 /* consecutive encoder failures (without any output) */
 #define TVH_ENCODER_MAX_ERRORS 3
+
+/* dedicated hw decoder: packets with an error / without any output */
+#define TVH_DECODER_MAX_ERRORS 3
+#define TVH_DECODER_MAX_IDLE   250
 
 
 /* TVHContextType =========================================================== */
@@ -391,28 +400,16 @@ tvh_context_push_frame(TVHContext *self, AVFrame *avframe)
 }
 
 
-/* Replace a failed video encoder. The encoder (and the filter graph) is opened
-   again for the next frame.
-
-   Never feed a failed encoder: the hw encoders do not recover on their own and
-   the next call may hang. For example, the QSV encoder in libavcodec ignores
-   the failed (GPU hang, device lost) sync operation, reports it only as
-   AVERROR_INVALIDDATA (Invalid FrameType:0) and leaks the output packet. Then it
-   waits without any timeout while the device is busy. */
+/* Release the encoder and the filter graph, both are opened again for the next
+   frame. */
 static int
-tvh_context_reset_encoder(TVHContext *self, int err)
+tvh_context_free_encoder(TVHContext *self)
 {
     const AVCodec *codec = self->oavctx->codec;
 
     self->encoder_failed = 0;
-    if (++self->encoder_errors > TVH_ENCODER_MAX_ERRORS) {
-        tvh_context_log(self, LOG_ERR, "encoder failed repeatedly (%s), "
-                        "stopping the stream", av_err2str(err));
-        return AVERROR_EXTERNAL;
-    }
-    tvh_context_log(self, LOG_ERR, "encoder failed (%s), restarting it",
-                    av_err2str(err));
-
+    self->in_width = self->in_height = 0;
+    self->in_frames = NULL;
     av_frame_unref(self->oavframe);
     avfilter_graph_free(&self->avfltgraph); // frees filter contexts
     self->iavfltctx = NULL;
@@ -426,18 +423,151 @@ tvh_context_reset_encoder(TVHContext *self, int err)
 }
 
 
+/* Is the input from a dedicated hw decoder (QSV)? */
+static int
+tvh_context_is_hw_decoder(TVHContext *self)
+{
+#if ENABLE_HWACCELS
+    return self->type->media_type == AVMEDIA_TYPE_VIDEO &&
+           hwaccels_decode_is_dedicated(self->iavctx->codec);
+#else
+    return 0;
+#endif
+}
+
+
+static int
+tvh_context_is_hw_pix_fmt(enum AVPixelFormat pix_fmt)
+{
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pix_fmt);
+    return desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL);
+}
+
+
+/* Remember the frame parameters for which the encoder is opened. */
+static void
+tvh_context_set_input(TVHContext *self, AVFrame *avframe)
+{
+    AVBufferRef *frames = avframe->hw_frames_ctx;
+
+    self->in_pix_fmt    = avframe->format;
+    self->in_sw_pix_fmt = frames ?
+        ((AVHWFramesContext *)frames->data)->sw_format : avframe->format;
+    self->in_width      = avframe->width;
+    self->in_height     = avframe->height;
+    self->in_frames     = frames ? frames->data : NULL;
+}
+
+
+/* The hw filters and encoders are bound to the size and to the frame pool.
+   Everything must be opened again when the decoder starts to use another pool
+   (resolution or bit depth change) or when it switches between the hw and
+   software decoding. The size of the encoded video is not changed. */
+static int
+tvh_context_check_input(TVHContext *self, AVFrame *avframe)
+{
+    const void *frames = avframe->hw_frames_ctx ?
+                         avframe->hw_frames_ctx->data : NULL;
+
+    if (!self->in_width || !avcodec_is_open(self->oavctx) ||
+        (avframe->format == self->in_pix_fmt &&
+         avframe->width  == self->in_width &&
+         avframe->height == self->in_height &&
+         frames          == self->in_frames)) {
+        return 0;
+    }
+    if (!tvh_context_is_hw_pix_fmt(avframe->format) &&
+        !tvh_context_is_hw_pix_fmt(self->in_pix_fmt) &&
+        !tvh_context_is_hw_pix_fmt(self->oavctx->pix_fmt)) {
+        return 0; // libavfilter can handle the software frames
+    }
+    tvh_context_log(self, LOG_INFO, "input changed from %dx%d %s to %dx%d %s, "
+                    "restarting filters and encoder",
+                    self->in_width, self->in_height,
+                    av_get_pix_fmt_name(self->in_pix_fmt),
+                    avframe->width, avframe->height,
+                    av_get_pix_fmt_name(avframe->format));
+
+    // ship the delayed frames
+    if (self->iavfltctx && self->oavfltctx &&
+        av_buffersrc_add_frame_flags(self->iavfltctx, NULL,
+                                     AV_BUFFERSRC_FLAG_PUSH) >= 0) {
+        while (!tvh_context_pull_frame(self, self->oavframe)) {
+            if (tvh_context_encode_frame(self, self->oavframe)) {
+                break;
+            }
+        }
+    }
+    if (!self->encoder_failed) {
+        tvh_context_encode_frame(self, NULL);
+    }
+    return tvh_context_free_encoder(self);
+}
+
+
+/* Replace a failed video encoder. The encoder (and the filter graph) is opened
+   again for the next frame.
+
+   Never feed a failed encoder: the hw encoders do not recover on their own and
+   the next call may hang. For example, the QSV encoder in libavcodec ignores
+   the failed (GPU hang, device lost) sync operation, reports it only as
+   AVERROR_INVALIDDATA (Invalid FrameType:0) and leaks the output packet. Then it
+   waits without any timeout while the device is busy. */
+static int
+tvh_context_reset_encoder(TVHContext *self, int err)
+{
+    self->encoder_failed = 0;
+    if (++self->encoder_errors > TVH_ENCODER_MAX_ERRORS) {
+        if (self->in_pix_fmt == AV_PIX_FMT_QSV) {
+            // the last chance: do not use the decoded hw frames
+            self->encoder_errors = 0;
+            self->hw_pipeline_failed = 1;
+            return AVERROR_EXTERNAL;
+        }
+        tvh_context_log(self, LOG_ERR, "encoder failed repeatedly (%s), "
+                        "stopping the stream", av_err2str(err));
+        return AVERROR_EXTERNAL;
+    }
+    tvh_context_log(self, LOG_ERR, "encoder failed (%s), restarting it",
+                    av_err2str(err));
+
+    return tvh_context_free_encoder(self);
+}
+
+
 static int
 tvh_context_encode(TVHContext *self, AVFrame *avframe)
 {
-    int ret = 0;
+    int ret = 0, hw = 0;
 
-    if (!avcodec_is_open(self->oavctx)) {
-        ret = tvh_context_open(self, OPEN_ENCODER);
+    if (self->type->media_type == AVMEDIA_TYPE_VIDEO) {
+        hw = avframe->format == AV_PIX_FMT_QSV;
+        if (hw && avframe->best_effort_timestamp != AV_NOPTS_VALUE) {
+            avframe->pts = avframe->best_effort_timestamp;
+        }
+        ret = tvh_context_check_input(self, avframe);
     }
-    if (!ret && !(ret = tvh_context_push_frame(self, avframe))) {
-        while ((ret = tvh_context_pull_frame(self, self->oavframe)) != AVERROR(EAGAIN)) {
-            if (ret || (ret = tvh_context_encode_frame(self, self->oavframe))) {
-                break;
+    if (!ret && !avcodec_is_open(self->oavctx)) {
+        if (self->type->media_type == AVMEDIA_TYPE_VIDEO) {
+            tvh_context_set_input(self, avframe);
+        }
+        if ((ret = tvh_context_open(self, OPEN_ENCODER)) && hw) {
+            self->hw_pipeline_failed = 1;
+        }
+    }
+    if (!ret) {
+        if ((ret = tvh_context_push_frame(self, avframe))) {
+            self->hw_pipeline_failed = hw && ret != AVERROR(EAGAIN);
+        }
+        else {
+            while ((ret = tvh_context_pull_frame(self, self->oavframe)) != AVERROR(EAGAIN)) {
+                if (ret) {
+                    self->hw_pipeline_failed = hw && ret != AVERROR_EOF;
+                    break;
+                }
+                if ((ret = tvh_context_encode_frame(self, self->oavframe))) {
+                    break;
+                }
             }
         }
     }
@@ -459,7 +589,15 @@ tvh_context_receive_frame(TVHContext *self, AVFrame *avframe)
     int ret = -1;
 
     while ((ret = avcodec_receive_frame(self->iavctx, avframe)) != AVERROR(EAGAIN)) {
-        if (ret || (ret = tvh_context_encode(self, avframe))) {
+        if (ret) {
+            if (ret != AVERROR_EOF) {
+                self->decoder_error = ret;
+            }
+            break;
+        }
+        self->decoder_frames = 1;
+        self->decoder_errors = self->decoder_idle = 0;
+        if ((ret = tvh_context_encode(self, avframe))) {
             break;
         }
     }
@@ -474,26 +612,109 @@ tvh_context_decode_packet(TVHContext *self, const AVPacket *avpkt)
 
     while ((ret = avcodec_send_packet(self->iavctx, avpkt)) == AVERROR(EAGAIN)) {
         if ((ret = tvh_context_receive_frame(self, self->iavframe))) {
-            break;
+            return (ret == AVERROR_EOF) ? 0 : ret;
         }
     }
     if (!ret) {
         ret = tvh_context_receive_frame(self, self->iavframe);
     }
+    else if (ret != AVERROR_EOF) {
+        self->decoder_error = ret;
+    }
     return (ret == AVERROR_EOF) ? 0 : ret;
+}
+
+
+/* Replace the dedicated hw decoder (QSV) with the native one, which uses VAAPI
+   if possible or the CPU. */
+static int
+tvh_context_fallback_decoder(TVHContext *self, int err)
+{
+#if ENABLE_HWACCELS
+    const AVCodec *codec = avcodec_find_decoder(self->iavctx->codec_id);
+
+    if (!codec || hwaccels_decode_is_dedicated(codec)) {
+        return err;
+    }
+    tvh_context_log(self, LOG_WARNING, "decoder %s failed (%s), using %s",
+                    self->iavctx->codec->name, av_err2str(err), codec->name);
+
+    // the encoder cannot use other frames (it is not flushed if it failed,
+    // otherwise see tvh_context_check_input())
+    if ((self->hw_pipeline_failed || !avcodec_is_open(self->oavctx)) &&
+        tvh_context_free_encoder(self)) {
+        return AVERROR(ENOMEM);
+    }
+    self->hw_pipeline_failed = 0;
+    self->decoder_error = self->decoder_errors = 0;
+    self->decoder_idle = self->decoder_frames = 0;
+
+    av_frame_unref(self->iavframe);
+    hwaccels_decode_close_context(self->iavctx);
+    avcodec_free_context(&self->iavctx);
+    if (!(self->iavctx = tvh_context_alloc_avctx(self, codec))) {
+        return AVERROR(ENOMEM);
+    }
+    return 0;
+#else
+    return err;
+#endif
+}
+
+
+/* Returns 1 when the dedicated hw decoder was replaced. */
+static int
+tvh_context_check_hw_decoder(TVHContext *self, int *ret)
+{
+    int err = self->decoder_error, failed;
+
+    self->decoder_error = 0;
+    if (self->hw_pipeline_failed) {
+        err = *ret ?: AVERROR_EXTERNAL;
+        failed = 1;
+    }
+    else if (err && err != AVERROR_INVALIDDATA) {
+        // not supported (no frame yet) or a permanent failure
+        failed = !self->decoder_frames ||
+                 ++self->decoder_errors >= TVH_DECODER_MAX_ERRORS;
+        if (*ret == err) {
+            *ret = 0;
+        }
+    }
+    else {
+        err = AVERROR_INVALIDDATA;
+        failed = ++self->decoder_idle > TVH_DECODER_MAX_IDLE;
+    }
+    if (!failed) {
+        return 0;
+    }
+    *ret = tvh_context_fallback_decoder(self, err);
+    return *ret == 0;
 }
 
 
 static int
 tvh_context_decode(TVHContext *self, AVPacket *avpkt)
 {
-    int ret = 0;
+    int ret, hw;
 
+again:
+    ret = 0;
+    hw = tvh_context_is_hw_decoder(self);
     if (!avcodec_is_open(self->iavctx)) {
         ret = tvh_context_open(self, OPEN_DECODER);
+        if (ret && ret != AVERROR(EAGAIN) && hw) {
+            if ((ret = tvh_context_fallback_decoder(self, ret))) {
+                return ret;
+            }
+            goto again;
+        }
     }
     if (!ret && !(ret = _context_decode(self, avpkt))) {
         ret = tvh_context_decode_packet(self, avpkt);
+        if (hw && tvh_context_check_hw_decoder(self, &ret)) {
+            goto again; // the same packet, it might be the key frame
+        }
     }
     return (ret == AVERROR(EAGAIN) || ret == AVERROR_INVALIDDATA) ? 0 : ret;
 }
@@ -502,7 +723,11 @@ tvh_context_decode(TVHContext *self, AVPacket *avpkt)
 static void
 tvh_context_flush(TVHContext *self)
 {
-    tvh_context_decode_packet(self, NULL);
+    // never drain a hw decoder which was not started or which failed
+    if (!tvh_context_is_hw_decoder(self) ||
+        (self->decoder_frames && !self->decoder_errors)) {
+        tvh_context_decode_packet(self, NULL);
+    }
     tvh_context_encode_frame(self, NULL);
 }
 
@@ -569,6 +794,9 @@ tvh_context_open_filters(TVHContext *self,
     tvh_context_log(self, LOG_DEBUG, "filters: source args: '%s'", source_args);
     tvh_context_log(self, LOG_DEBUG, "filters: filters: '%s'", filters);
 
+    avfilter_graph_free(&self->avfltgraph); // a failed open
+    self->iavfltctx = self->oavfltctx = NULL;
+
     if (!(self->avfltgraph = avfilter_graph_alloc()) ||
         !(iavfltio = avfilter_inout_alloc()) ||
         !(oavfltio = avfilter_inout_alloc()) ||
@@ -592,10 +820,10 @@ tvh_context_open_filters(TVHContext *self,
     }
 
     // additional buffersrc params
-    if (!strcmp("buffer", source_name) && self->iavctx->hw_frames_ctx) { // hmm...
+    if (!strcmp("buffer", source_name) && self->iavframe->hw_frames_ctx) {
         memset(par, 0, sizeof(AVBufferSrcParameters));
         par->format = AV_PIX_FMT_NONE;
-        par->hw_frames_ctx = self->iavctx->hw_frames_ctx;
+        par->hw_frames_ctx = self->iavframe->hw_frames_ctx; // the filter adds a reference
         ret = av_buffersrc_parameters_set(self->iavfltctx, par);
         if (ret < 0) {
             tvh_context_log(self, LOG_ERR,
@@ -660,6 +888,15 @@ tvh_context_open_filters(TVHContext *self,
                 ret = -1;
                 goto finish;
             }
+        }
+    }
+
+    // vpp_qsv: the encoder keeps frames from its output pool (64 + extra)
+    if (!strcmp("buffer", source_name) && self->in_pix_fmt == AV_PIX_FMT_QSV &&
+        self->oavctx->extra_hw_frames > 32) {
+        for (i = 0; i < self->avfltgraph->nb_filters; i++) {
+            self->avfltgraph->filters[i]->extra_hw_frames =
+                self->oavctx->extra_hw_frames - 32;
         }
     }
 
@@ -760,6 +997,8 @@ tvh_context_create(TVHStream *stream, TVHCodecProfile *profile,
     }
     self->stream = stream;
     self->profile = profile;
+    self->in_pix_fmt = self->in_sw_pix_fmt = AV_PIX_FMT_NONE;
+    self->hw_accel_ifmt = AV_PIX_FMT_NONE;
     if (tvh_context_setup(self, iavcodec, oavcodec)) {
         tvh_context_destroy(self);
         return NULL;
@@ -807,6 +1046,7 @@ tvh_context_destroy(TVHContext *self)
             avcodec_free_context(&self->iavctx);
             self->iavctx = NULL;
         }
+        av_buffer_unref(&self->hw_device_octx);
         self->type = NULL;
         self->profile = NULL;
         self->stream = NULL;

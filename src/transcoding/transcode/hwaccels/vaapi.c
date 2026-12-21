@@ -580,7 +580,9 @@ tvhva_context_create(const char *logpref,
 static int
 vaapi_get_buffer2(AVCodecContext *avctx, AVFrame *avframe, int flags)
 {
-    if (!(avctx->codec->capabilities & AV_CODEC_CAP_DR1)) {
+    /* no frame pool: the decoder switched to software decoding */
+    if (!(avctx->codec->capabilities & AV_CODEC_CAP_DR1) ||
+        !avctx->hw_frames_ctx) {
         return avcodec_default_get_buffer2(avctx, avframe, flags);
     }
     return av_hwframe_get_buffer(avctx->hw_frames_ctx, avframe, 0);

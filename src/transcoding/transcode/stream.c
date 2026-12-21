@@ -21,6 +21,10 @@
 #include "internals.h"
 #include "../codec/internals.h"
 
+#if ENABLE_HWACCELS
+#include "hwaccels/hwaccels.h"
+#endif
+
 
 /* TVHStream ================================================================ */
 
@@ -87,6 +91,16 @@ tvh_stream_setup(TVHStream *self, TVHCodecProfile *profile, tvh_ssc_t *ssc)
       }
     }
 #endif
+#if ENABLE_HWACCELS
+    if (!icodec &&
+        idnode_is_instance(&profile->idnode,
+                           (idclass_t *)&codec_profile_video_class) &&
+        tvh_codec_profile_video_get_hwaccel(profile) > 0) {
+        // NULL: use the native decoder (with VAAPI if available)
+        icodec = hwaccels_decode_find_decoder(
+            tvh_codec_profile_get_avcodec(profile), icodec_id);
+    }
+#endif
     if (!icodec && !(icodec = avcodec_find_decoder(icodec_id))) {
         tvh_stream_log(self, LOG_ERR, "failed to find decoder for '%s'",
                        streaming_component_type2txt(ssc->es_type));
@@ -107,6 +121,8 @@ tvh_stream_setup(TVHStream *self, TVHCodecProfile *profile, tvh_ssc_t *ssc)
                                              icodec, ocodec, ssc->ssc_gh))) {
         return -1;
     }
+    self->es_width = ssc->es_width;
+    self->es_height = ssc->es_height;
     self->type = ssc->es_type = codec_id2streaming_component_type(ocodec->id);
     if (ssc->es_type == SCT_UNKNOWN) {
         tvh_stream_log(self, LOG_ERR, "unable to translate AV type %s [%d] to SCT!", ocodec->name, ocodec->id);
