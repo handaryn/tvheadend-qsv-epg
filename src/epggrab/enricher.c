@@ -63,6 +63,7 @@
 #define TVDB_SEARCH_LIMIT     5
 #define TVDB_TOKEN_MAX_AGE    (25 * 24 * 3600) /* tokens are valid 1 month */
 #define TVDB_MAX_ERRORS       3                /* consecutive, per run */
+#define ENR_MAX_LOOKUP_SEC    (10 * 60)        /* remote lookups, per run */
 #define TVDB_CACHE_FILE       "epggrab/tvdb_cache.json"
 #define TVDB_TOKEN_FILE       "epggrab/tvdb_token.json"
 
@@ -97,6 +98,7 @@ typedef struct enr_run {
   time_t  ttl;
   time_t  now;
   /* state */
+  int64_t deadline;                            /* for the remote lookups */
   int     tvdb_stop;
   int     tvdb_errors_seq;
   int     tmdb_stop;
@@ -1310,6 +1312,22 @@ tvdb_apply ( htsmsg_t *tags, htsmsg_t *e )
   return n > 0;
 }
 
+/*
+ * The other imports wait for enricher_mutex, so a slow server must not block
+ * them for hours. The remaining titles are looked up in the next run.
+ */
+static int
+enr_expired ( enr_run_t *run )
+{
+  if (getfastmonoclock() < run->deadline)
+    return 0;
+  if (!run->tvdb_stop || !run->tmdb_stop)
+    tvhwarn(LS_EPGGRAB, "enricher: lookups take too long, "
+                        "the rest is postponed to the next run");
+  run->tvdb_stop = run->tmdb_stop = 1;
+  return 1;
+}
+
 static void
 tvdb_enrich ( enr_run_t *run, htsmsg_t *tags )
 {
@@ -1331,6 +1349,7 @@ tvdb_enrich ( enr_run_t *run, htsmsg_t *tags )
   } else {
     /* an incomplete entry is still usable when the lookup fails */
     if (run->tvdb_lookups < run->max_lookups && enricher_alive() &&
+        !enr_expired(run) &&
         !(run->tvdb ? run->tvdb_stop : run->tmdb_stop)) {
       run->tvdb_lookups++;
       if ((n = enr_lookup(run, title, key, e)) != NULL)
@@ -1474,6 +1493,7 @@ epggrab_enricher_run ( const char *modid, htsmsg_t *tv )
   tm1 = getfastmonoclock();
   tvh_mutex_lock(&enricher_mutex);
   run.now = gclk();
+  run.deadline = getfastmonoclock() + sec2mono(ENR_MAX_LOOKUP_SEC);
 
   HTSMSG_FOREACH(f, tags) {
     if (strcmp(htsmsg_field_name(f), "programme") ||
