@@ -221,6 +221,8 @@ typedef struct htsp_file {
 } htsp_file_t;
 
 #define HTSP_DEFAULT_QUEUE_DEPTH 500000
+#define HTSP_MAX_QUEUE_DEPTH     (64*1024*1024) /* the client's queueDepth */
+#define HTSP_MIN_QUEUE_LIMIT     (16*1024*1024) /* hard limit, all packets */
 
 /* **************************************************************************
  * Support routines
@@ -2697,8 +2699,9 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
 
   hs->hs_htsp = htsp;
   hs->hs_90khz = req90khz;
-  hs->hs_queue_depth = htsmsg_get_u32_or_default(in, "queueDepth",
-						 HTSP_DEFAULT_QUEUE_DEPTH);
+  hs->hs_queue_depth = MIN(htsmsg_get_u32_or_default(in, "queueDepth",
+						     HTSP_DEFAULT_QUEUE_DEPTH),
+			   HTSP_MAX_QUEUE_DEPTH);
   htsp_init_queue(&hs->hs_q, 0);
 
   hs->hs_sid = sid;
@@ -4201,12 +4204,15 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
     return;
   }
 
-  if(video &&
-     ((qlen > hs->hs_queue_depth     && pkt->v.pkt_frametype == PKT_B_FRAME) ||
-      (qlen > hs->hs_queue_depth * 2 && pkt->v.pkt_frametype == PKT_P_FRAME) ||
-      (qlen > hs->hs_queue_depth * 3))) {
+  /* the last limit applies to audio, subtitles and radio channels too */
+  if((video &&
+      ((qlen > hs->hs_queue_depth     && pkt->v.pkt_frametype == PKT_B_FRAME) ||
+       (qlen > hs->hs_queue_depth * 2 && pkt->v.pkt_frametype == PKT_P_FRAME) ||
+       (qlen > hs->hs_queue_depth * 3))) ||
+     qlen > MAX(hs->hs_queue_depth * 3, HTSP_MIN_QUEUE_LIMIT)) {
 
-    hs->hs_dropstats[pkt->v.pkt_frametype]++;
+    if (video)
+      hs->hs_dropstats[pkt->v.pkt_frametype]++;
 
     /* Queue size protection */
     pkt_ref_dec(pkt);

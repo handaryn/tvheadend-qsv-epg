@@ -76,8 +76,9 @@ streaming_queue_deliver(void *opauqe, streaming_message_t *sm)
 
   tvh_mutex_lock(&sq->sq_mutex);
 
-  /* queue size protection */
-  if (sq->sq_maxsize && sq->sq_maxsize < sq->sq_size) {
+  /* queue size protection, keep the control messages */
+  if (sq->sq_maxsize && sq->sq_maxsize < sq->sq_size &&
+      (sm->sm_type == SMT_PACKET || sm->sm_type == SMT_MPEGTS)) {
     streaming_msg_free(sm);
   } else {
     TAILQ_INSERT_TAIL(&sq->sq_queue, sm, sm_link);
