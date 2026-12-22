@@ -374,9 +374,9 @@ http_client_ssl_read_update( http_client_t *hc )
   if (len) {
     if (ssl->rbio_pos + len > ssl->rbio_size) {
       ssl->rbio_buf = realloc(ssl->rbio_buf, ssl->rbio_pos + len);
-      ssl->rbio_size += len;
+      ssl->rbio_size = ssl->rbio_pos + len;
     }
-    memcpy(ssl->rbio_buf + ssl->rbio_pos, rbuf + (len - r), len);
+    memcpy(ssl->rbio_buf + ssl->rbio_pos, rbuf + (r - len), len);
     ssl->rbio_pos += len;
   }
   return 0;
@@ -413,9 +413,9 @@ http_client_ssl_write_update( http_client_t *hc )
     if (len) {
       if (ssl->wbio_pos + len > ssl->wbio_size) {
         ssl->wbio_buf = realloc(ssl->wbio_buf, ssl->wbio_pos + len);
-        ssl->wbio_size += len;
+        ssl->wbio_size = ssl->wbio_pos + len;
       }
-      memcpy(ssl->wbio_buf + ssl->wbio_pos, rbuf + (len - r), len);
+      memcpy(ssl->wbio_buf + ssl->wbio_pos, rbuf + (r - len), len);
       ssl->wbio_pos += len;
     }
     if (r2 < 0) {
@@ -921,11 +921,9 @@ http_client_data_received( http_client_t *hc, char *buf, ssize_t len, int hdr )
 
   csize = hc->hc_csize == (size_t)-1 ? 0 : hc->hc_csize;
   l = len;
-  if (hc->hc_csize && hc->hc_csize != (size_t)-1 && hc->hc_rpos > csize) {
-    l2 = hc->hc_rpos - csize;
-    if (l2 < l)
-      l = l2;
-  }
+  if (csize && hc->hc_rpos < (size_t)csize &&
+      (size_t)csize - hc->hc_rpos < (size_t)l)
+    l = csize - hc->hc_rpos;
   if (l) {
     if (hc->hc_chunked) {
       l = http_client_data_chunked(hc, buf, l, &end);
@@ -950,7 +948,7 @@ http_client_data_received( http_client_t *hc, char *buf, ssize_t len, int hdr )
     l2 = len - l;
     if (l2 + 1 > hc->hc_rsize)
       hc->hc_rbuf = realloc(hc->hc_rbuf, hc->hc_rsize = l2 + 1);
-    memcpy(hc->hc_rbuf, buf + l, l2);
+    memmove(hc->hc_rbuf, buf + l, l2);
     hc->hc_rbuf[l2] = '\0';
     hc->hc_rpos = l2;
   }
@@ -1589,8 +1587,9 @@ http_client_reconnect
   return 0;
 
 err4:
-  SSL_free(ssl->ssl);
+  SSL_free(ssl->ssl); /* also frees the BIOs */
   ssl->ssl = NULL;
+  ssl->rbio = ssl->wbio = NULL;
 err3:
   BIO_free(ssl->rbio);
   BIO_free(ssl->wbio);
@@ -1601,6 +1600,7 @@ err2:
 err1:
   close(hc->hc_fd);
   hc->hc_fd = -1;
+  hc->hc_ssl = NULL;
   free(ssl);
 errnval:
   return -EINVAL;
