@@ -324,6 +324,8 @@ dvr_clean_directory_separator(char *s, char *tmp, size_t tmplen)
         *p = '-';
       else if (*s == '"')
         *p = '\'';
+      else if (*s == '\\')
+        *p = '-';
       else
         *p = *s;
     *p = '\0';
@@ -334,6 +336,8 @@ dvr_clean_directory_separator(char *s, char *tmp, size_t tmplen)
         *s = '-';
       else if (*s == '"')
         *s = '\'';
+      else if (*s == '\\')
+        *s = '-';
     return tmp;
   }
 }
