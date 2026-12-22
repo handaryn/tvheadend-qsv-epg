@@ -33,6 +33,7 @@ rtsp_send_ext( http_client_t *hc, http_cmd_t cmd,
            const char *body, size_t size )
 {
   http_arg_list_t h;
+  int r;
   size_t blen = 7 + strlen(hc->hc_host) +
                 (hc->hc_port != 554 ? 7 : 0) +
                 (path ? strlen(path) : 1) + 1;
@@ -65,10 +66,13 @@ rtsp_send_ext( http_client_t *hc, http_cmd_t cmd,
   else
     buf2[0] = '\0';
   snprintf(buf, blen, "rtsp://%s%s%s", hc->hc_host, buf2, path ? path : "/");
+  tvh_mutex_lock(&hc->hc_mutex);
   if(size > 0)
-    return http_client_send(hc, cmd, buf, query, hdr, buf_body, size + 2);
+    r = http_client_send(hc, cmd, buf, query, hdr, buf_body, size + 2);
   else
-    return http_client_send(hc, cmd, buf, query, hdr, NULL, 0);
+    r = http_client_send(hc, cmd, buf, query, hdr, NULL, 0);
+  tvh_mutex_unlock(&hc->hc_mutex);
+  return r;
 }
 
 void
@@ -287,8 +291,8 @@ int rtsp_describe_decode(http_client_t *hc, const char *buf, size_t len) {
   for (n = 0; n < len; n++) {
     p = buf + n;
     if (strncmp(p, "a=range", 7) == 0) {
-      // Parse remote timeshift buffer info
-      if (strncmp(p + 8, "npt=", 4) == 0) {
+      // Parse RTSP range info
+      if (n + 12 <= len && strncmp(p + 8, "npt=", 4) == 0) {
         sscanf(p + 8, "npt=%" PRItime_t "-%" PRItime_t, &hc->hc_rtsp_range_start,
             &hc->hc_rtsp_range_end);
       }
