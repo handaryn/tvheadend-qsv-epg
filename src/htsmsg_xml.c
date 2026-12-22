@@ -228,7 +228,7 @@ htsmsg_xml_parse_attrib
   }
 
   attriblen = src - attribname;
-  if(attriblen < 1 || attriblen > 65535) {
+  if(attriblen < 1 || attriblen > 255) {
     xmlerr(xp, "Invalid attribute name");
     return NULL;
   }
@@ -333,7 +333,7 @@ htsmsg_xml_parse_tag(xmlparser_t *xp, htsmsg_t *parent, char *src)
   }
 
   taglen = src - tagname;
-  if(taglen < 1 || taglen > 65535) {
+  if(taglen < 1 || taglen > 255) {
     xmlerr(xp, "Invalid tag name");
     return NULL;
   }
@@ -387,7 +387,15 @@ htsmsg_xml_parse_tag(xmlparser_t *xp, htsmsg_t *parent, char *src)
 	   !memcmp(ns->xmlns_prefix, tagname, ns->xmlns_prefix_len)) {
 
 	  int llen = taglen - i - 1;
-	  char *n = malloc(ns->xmlns_norm_len + llen + 1);
+	  char *n;
+
+	  if(ns->xmlns_norm_len + llen > 255) {
+	    htsmsg_destroy(m);
+	    xmlerr(xp, "Invalid tag name");
+	    src = NULL;
+	    goto done;
+	  }
+	  n = malloc(ns->xmlns_norm_len + llen + 1);
 
 	  n[ns->xmlns_norm_len + llen] = 0;
 	  memcpy(n, ns->xmlns_norm, ns->xmlns_norm_len);
@@ -434,7 +442,7 @@ htsmsg_xml_parse_pi(xmlparser_t *xp, htsmsg_t *parent, char *src)
   }
 
   l = src - s;
-  if(l < 1 || l > 65536) {
+  if(l < 1 || l > 255) {
     xmlerr(xp, "Invalid 'Processing instructions' name");
     return NULL;
   }

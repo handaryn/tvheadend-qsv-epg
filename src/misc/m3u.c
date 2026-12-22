@@ -159,7 +159,7 @@ htsmsg_t *parse_m3u
         if (*data == '=') {
           *data = '\0';
           x = get_m3u_str(data + 1, &data, &delim);
-          if (*p && *x) {
+          if (*p && *x && strlen(p) <= 255) {
             y = intlconv_to_utf8safestr(charset_id, x, strlen(x)*2);
             htsmsg_add_str(item, p, y ?: ".invalid.charset.");
             free(y);
@@ -209,7 +209,7 @@ multi:
         if (*data == '=') {
           *data = '\0';
           x = get_m3u_str(data + 1, &data, &delim);
-          if (*x && *p)
+          if (*x && *p && strlen(p) <= 255)
             htsmsg_add_str(t, p, x);
           get_m3u_str_post(&data, delim);
         } else {
