@@ -728,7 +728,13 @@ tvh_context_flush(TVHContext *self)
         (self->decoder_frames && !self->decoder_errors)) {
         tvh_context_decode_packet(self, NULL);
     }
-    tvh_context_encode_frame(self, NULL);
+    // never feed a failed encoder, see tvh_context_reset_encoder() - it might
+    // have failed right now, when the delayed frames were encoded
+    if (avcodec_is_open(self->oavctx) &&
+        !self->encoder_failed && !self->hw_pipeline_failed &&
+        self->encoder_errors <= TVH_ENCODER_MAX_ERRORS) {
+        tvh_context_encode_frame(self, NULL);
+    }
 }
 
 
