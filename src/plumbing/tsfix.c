@@ -649,7 +649,7 @@ recover_pts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 	     try to find it */
           total = 0;
           PKTREF_FOREACH(srch, &tf->tf_ptsq) {
-            if (pkt->pkt_componentindex != tfs->tfs_index)
+            if (srch->pr_pkt->pkt_componentindex != tfs->tfs_index)
               continue;
             total++;
             if (srch->pr_pkt->v.pkt_frametype <= PKT_P_FRAME &&
@@ -762,7 +762,8 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
     }
   }
 
-  int pdur = pkt->pkt_duration >> pkt->v.pkt_field;
+  int pdur = tfs->tfs_video ? pkt->pkt_duration >> pkt->v.pkt_field
+                            : pkt->pkt_duration;
 
   if (pkt->pkt_dts == PTS_UNSET) {
     if (tfs->tfs_last_dts_in == PTS_UNSET) {
