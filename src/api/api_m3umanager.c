@@ -1057,7 +1057,8 @@ api_m3umanager_epg_channels
   qsort(sel, count, sizeof(*sel), m3um_epg_cmp_name);
 
   l = htsmsg_create_list();
-  for (i = MAX(start, 0); i < count && (limit <= 0 || i - start < limit); i++) {
+  start = MINMAX(start, 0, count); /* before the conversion to int */
+  for (i = start; i < count && (limit <= 0 || i - start < limit); i++) {
     m = htsmsg_create_map();
     htsmsg_add_str(m, "id", sel[i]->id);
     htsmsg_add_str(m, "name", sel[i]->name);
