@@ -1292,6 +1292,12 @@ profile_chain_close(profile_chain_t *prch)
   if (prch == NULL)
     return;
 
+#if ENABLE_TIMESHIFT && ENABLE_IPTV
+  /* the status thread uses the shared tsfix */
+  if (prch->prch_rtsp)
+    rtsp_st_stop(prch->prch_rtsp);
+#endif
+
   profile_sharer_destroy(prch);
 
 #if ENABLE_TIMESHIFT

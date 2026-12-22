@@ -245,8 +245,11 @@ struct rtsp_st {
   streaming_target_t          *output;    ///< Output dest
   streaming_target_t          *tsfix;
   pthread_t                   st_thread;
-  volatile int                run;
-  volatile int                rtsp_input_start;
+  int                         st_thread_ok;
+  tvh_mutex_t                 lock;       ///< Protects the fields below
+  tvh_cond_t                  cond;
+  int                         run;
+  int                         rtsp_input_start;
   iptv_mux_t *im;
 };
 
@@ -254,6 +257,7 @@ typedef struct rtsp_st rtsp_st_t;
 #if ENABLE_TIMESHIFT
 void *rtsp_status_thread(void *p) ;
 streaming_target_t* rtsp_st_create(streaming_target_t *out, profile_chain_t *prch);
+void rtsp_st_stop(streaming_target_t *st);
 void rtsp_st_destroy(streaming_target_t *st);
 #endif
 #endif /* __IPTV_PRIVATE_H__ */

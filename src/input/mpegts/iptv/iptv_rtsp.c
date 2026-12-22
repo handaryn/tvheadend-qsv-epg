@@ -408,13 +408,10 @@ static void rtsp_timeshift_fill_status(rtsp_st_t *ts, rtsp_priv_t *rp,
 }
 
 static void rtsp_timeshift_status
-  ( rtsp_st_t *pd, rtsp_priv_t *rp )
+  ( rtsp_st_t *pd, timeshift_status_t *status )
 {
   streaming_message_t *tsm, *tsm2;
-  timeshift_status_t *status;
 
-  status = calloc(1, sizeof(timeshift_status_t));
-  rtsp_timeshift_fill_status(pd, rp, status);
   tsm = streaming_msg_create_data(SMT_TIMESHIFT_STATUS, status);
   tsm2 = streaming_msg_clone(tsm);
   streaming_target_deliver2(pd->output, tsm);
@@ -425,22 +422,42 @@ void *rtsp_status_thread(void *p) {
   int64_t mono_now, mono_last_status = 0;
   rtsp_st_t *pd = p;
   rtsp_priv_t *rp;
+  timeshift_status_t *status;
 
+  tvh_mutex_lock(&pd->lock);
   while (pd->run) {
-    mono_now  = getfastmonoclock();
-    if(pd->im == NULL)
+    tvh_cond_timedwait(&pd->cond, &pd->lock, mclk() + ms2mono(100));
+    if (!pd->run)
+      break;
+    mono_now = getfastmonoclock();
+    if (pd->im == NULL || !pd->rtsp_input_start ||
+        mono_now < mono_last_status + sec2mono(1))
       continue;
+    /*
+     * iptv_rtsp_stop() releases im_data with iptv_lock held. Do not wait for
+     * the lock here: rtsp_input() takes pd->lock with the stream locks held
+     * and the iptv_lock owner might need them. Try it later when it's busy.
+     */
+    if (tvh_mutex_trylock(&iptv_lock))
+      continue;
+    status = NULL;
     rp = (rtsp_priv_t*) pd->im->im_data;
-    if(rp == NULL || !pd->rtsp_input_start)
-      continue;
-    if (mono_now >= (mono_last_status + sec2mono(1))) {
+    if (rp) {
       // In case no buffer updates available assume the buffer is being filled
       if(rp->hc && rp->hc->hc_rtsp_keep_alive_cmd != RTSP_CMD_DESCRIBE)
         rp->range_end++;
-      rtsp_timeshift_status(pd, rp);
+      status = calloc(1, sizeof(timeshift_status_t));
+      rtsp_timeshift_fill_status(pd, rp, status);
+    }
+    tvh_mutex_unlock(&iptv_lock);
+    if (status) {
+      tvh_mutex_unlock(&pd->lock);
+      rtsp_timeshift_status(pd, status);
+      tvh_mutex_lock(&pd->lock);
       mono_last_status = mono_now;
     }
   }
+  tvh_mutex_unlock(&pd->lock);
   return NULL;
 }
 
@@ -455,12 +472,28 @@ static void rtsp_input(void *opaque, streaming_message_t *sm) {
 
   switch (sm->sm_type) {
   case SMT_GRACE:
-    if (sm->sm_s != NULL)
+    if (sm->sm_s != NULL) {
+      tvh_mutex_lock(&pd->lock);
       pd->im = (iptv_mux_t*) ((mpegts_service_t*) sm->sm_s)->s_dvb_mux;
+      tvh_mutex_unlock(&pd->lock);
+    }
     streaming_target_deliver2(pd->output, sm);
     break;
   case SMT_START:
+    tvh_mutex_lock(&pd->lock);
     pd->rtsp_input_start = 1;
+    tvh_mutex_unlock(&pd->lock);
+    streaming_target_deliver2(pd->output, sm);
+    break;
+  case SMT_STOP:
+    tvh_mutex_lock(&pd->lock);
+    pd->rtsp_input_start = 0;
+    /* the mux might be deleted when the service is unlinked,
+       a restarted service continues without a new SMT_GRACE */
+    if (sm->sm_code != SM_CODE_SOURCE_RECONFIGURED &&
+        sm->sm_code != SM_CODE_NO_SERVICE)
+      pd->im = NULL;
+    tvh_mutex_unlock(&pd->lock);
     streaming_target_deliver2(pd->output, sm);
     break;
   case SMT_SKIP:
@@ -493,7 +526,10 @@ static void rtsp_input(void *opaque, streaming_message_t *sm) {
     streaming_msg_free(sm);
     break;
   case SMT_EXIT:
+    tvh_mutex_lock(&pd->lock);
     pd->run = 0;
+    tvh_cond_signal(&pd->cond, 0);
+    tvh_mutex_unlock(&pd->lock);
     streaming_target_deliver2(pd->output, sm);
     break;
   default:
@@ -515,16 +551,39 @@ streaming_target_t* rtsp_st_create(streaming_target_t *out, profile_chain_t *prc
   h->output = out;
   h->tsfix = prch->prch_share;
   h->run = 1;
-  tvh_thread_create(&h->st_thread, NULL, rtsp_status_thread, h, "rtsp-st");
+  tvh_mutex_init(&h->lock, NULL);
+  tvh_cond_init(&h->cond, 1);
   streaming_target_init(&h->input, &rtsp_input_ops, h, 0);
+  h->st_thread_ok = !tvh_thread_create(&h->st_thread, NULL, rtsp_status_thread,
+                                       h, "rtsp-st");
 
   return &h->input;
 }
 
+/*
+ * Stop the status thread. It delivers to the shared tsfix and to the output,
+ * so this must be called before they are destroyed.
+ */
+void rtsp_st_stop(streaming_target_t *st) {
+  rtsp_st_t *h = (rtsp_st_t*)st;
+
+  if (!h->st_thread_ok)
+    return;
+  tvh_mutex_lock(&h->lock);
+  h->run = 0;
+  tvh_cond_signal(&h->cond, 0);
+  tvh_mutex_unlock(&h->lock);
+  pthread_join(h->st_thread, NULL);
+  h->st_thread_ok = 0;
+}
+
 void rtsp_st_destroy(streaming_target_t *st) {
   rtsp_st_t *h = (rtsp_st_t*)st;
-  h->run = 0;
-  free(st);
+
+  rtsp_st_stop(st);
+  tvh_cond_destroy(&h->cond);
+  tvh_mutex_destroy(&h->lock);
+  free(h);
 }
 #endif
 /*
