@@ -325,6 +325,9 @@ timeshift_file_t *timeshift_filemgr_get ( timeshift_t *ts, int64_t start_time )
           tsf_tmp->ram_size = MIN(16*1024*1024, timeshift_conf.ram_segment_size);
           tsf_tmp->ram = malloc(tsf_tmp->ram_size);
           if (!tsf_tmp->ram) {
+            TAILQ_REMOVE(&ts->files, tsf_tmp, link);
+            tvh_mutex_destroy(&tsf_tmp->ram_lock);
+            memoryinfo_free(&timeshift_memoryinfo, sizeof(*tsf_tmp));
             free(tsf_tmp);
             tsf_tmp = NULL;
           } else {
