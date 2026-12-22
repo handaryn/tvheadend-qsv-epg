@@ -234,6 +234,10 @@ void opentv_load ( void );
 htsmsg_t *opentv_module_id_list( const char *lang );
 const char *opentv_check_module_id ( const char *id );
 
+/* Max. size of a (decompressed) remote XMLTV document in bytes,
+   the parsed tree needs several times more memory */
+#define EPGGRAB_XMLTV_MAX_SIZE (64 * 1024 * 1024)
+
 /* XMLTV module */
 void xmltv_init  ( void );
 void xmltv_done  ( void );

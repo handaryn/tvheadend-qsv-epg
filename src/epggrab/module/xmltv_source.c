@@ -47,7 +47,7 @@
 #endif
 
 #define XS_CONFIG_PATH      "epggrab/xmltv_source/config"
-#define XS_MAX_SIZE         (512 * 1024 * 1024) ///< Max. data size (bytes)
+#define XS_MAX_SIZE         EPGGRAB_XMLTV_MAX_SIZE ///< Max. data size (bytes)
 #define XS_CHUNK            (64 * 1024)
 #define XS_DEFAULT_CRON     "# Default config (00:14 and 12:14 everyday)\n" \
                             "14 */12 * * *"

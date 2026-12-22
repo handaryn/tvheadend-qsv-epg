@@ -941,6 +941,11 @@ epggrab_module_postproc ( epggrab_module_t *mod, char *data )
       len = read(rd, outbuf + outlen, outsize - outlen - 1);
       if (len > 0) {
         outlen += len;
+        /* a local grabber might provide more data */
+        if (outlen > MAX(inlen, (size_t)EPGGRAB_XMLTV_MAX_SIZE)) {
+          reason = "output too large";
+          goto fail;
+        }
       } else if (len == 0) {
         close(rd);
         rd = -1;
