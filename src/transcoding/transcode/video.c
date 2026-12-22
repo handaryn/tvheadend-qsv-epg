@@ -301,6 +301,7 @@ static int
 tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
 {
     AVRational ticks_per_frame;
+    int64_t ticks;
     int zero_copy = 0;
 
     avfilter_graph_free(&self->avfltgraph); // a failed open
@@ -345,7 +346,9 @@ tvh_video_context_open_encoder(TVHContext *self, AVDictionary **opts)
         self->iavctx->framerate = av_make_q(30, 1);
     }
     self->oavctx->framerate = self->iavctx->framerate;
-    self->oavctx->ticks_per_frame = (90000 * self->iavctx->framerate.den) / self->iavctx->framerate.num; // We assume 90kHz as timebase which is mandatory for MPEG-TS
+    // We assume 90kHz as timebase which is mandatory for MPEG-TS
+    ticks = (INT64_C(90000) * self->iavctx->framerate.den) / self->iavctx->framerate.num;
+    self->oavctx->ticks_per_frame = MINMAX(ticks, 1, INT_MAX);
     ticks_per_frame = av_make_q(self->oavctx->ticks_per_frame, 1);
     self->oavctx->time_base = av_inv_q(av_mul_q(
         self->oavctx->framerate, ticks_per_frame));
