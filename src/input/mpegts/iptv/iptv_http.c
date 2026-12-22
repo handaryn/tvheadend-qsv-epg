@@ -139,7 +139,7 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
 {
   htsmsg_t *items, *item, *inf, *sel = NULL, *key;
   htsmsg_field_t *f;
-  int64_t seq, bandwidth, sel_bandwidth = 0;
+  int64_t seq, cnt, bandwidth, sel_bandwidth = 0;
   int width, height, sel_width = 0, sel_height = 0;
   const char *s;
 
@@ -157,13 +157,15 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
         hp->hls_url = strdup(hp->hc->hc_url);
     }
     if (seq >= 0 && hp->hls_seq) {
-      for (; seq < hp->hls_seq; seq++) {
-        if (items) {
-          f = HTSMSG_FIRST(items);
-          if (f)
-            htsmsg_field_destroy(items, f);
-        }
-      }
+      cnt = 0;
+      if (items)
+        HTSMSG_FOREACH(f, items)
+          cnt++;
+      /* discontinuity (encoder restart, CDN failover) or missed segments */
+      if (hp->hls_seq < seq || hp->hls_seq - seq > cnt)
+        hp->hls_seq = seq;
+      for (; seq < hp->hls_seq && items && (f = HTSMSG_FIRST(items)); seq++)
+        htsmsg_field_destroy(items, f);
     } else {
       if (seq >= 0)
         hp->hls_seq = seq;
@@ -441,6 +443,11 @@ iptv_http_complete
   int r;
 
   if (hp == NULL || hp->shutdown || hp->im == NULL)
+    return 0;
+
+  /* httpc follows the redirect, we are called again for the target */
+  if (hc->hc_handle_location && http_status_is_redirect(hc->hc_code) &&
+      http_arg_get(&hc->hc_args, "Location"))
     return 0;
 
   if (hp->m3u_header) {

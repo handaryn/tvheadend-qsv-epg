@@ -763,7 +763,9 @@ http_client_finish( http_client_t *hc )
       return HTTP_CON_RECEIVING;
     }
   }
-  if (TAILQ_FIRST(&hc->hc_wqueue) && hc->hc_code == HTTP_STATUS_OK) {
+  /* also send a request queued on a new connection by data_complete */
+  if (TAILQ_FIRST(&hc->hc_wqueue) &&
+      (hc->hc_code == HTTP_STATUS_OK || hc->hc_reconnected)) {
     hc->hc_code = 0;
     return http_client_send_partial(hc);
   }
