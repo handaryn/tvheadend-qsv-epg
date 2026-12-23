@@ -36,6 +36,8 @@
 #include "parsers/parser_avc.h"
 #include "parsers/parser_hevc.h"
 
+#define LAV_MUXER_MAX_STREAMS 32
+
 typedef struct lav_muxer {
   muxer_t;
   AVFormatContext *lm_oc;
@@ -45,6 +47,7 @@ typedef struct lav_muxer {
   const AVBitStreamFilter *bsf_vp9_filter;
   int lm_fd;
   int lm_init;
+  int64_t lm_last_dts[LAV_MUXER_MAX_STREAMS];
 } lav_muxer_t;
 
 #define MUX_BUF_SIZE 4096
@@ -597,6 +600,19 @@ lav_muxer_write_pkt(muxer_t *m, streaming_message_type_t smt, void *data)
     if(!SCT_ISVIDEO(pkt->pkt_type) || pkt->v.pkt_frametype < PKT_P_FRAME)
       packet.flags |= AV_PKT_FLAG_KEY;
 
+    /* Drop duplicate or non-monotonic DTS packets before libavformat aborts the stream */
+    if (packet.dts != AV_NOPTS_VALUE &&
+        st->index >= 0 && st->index < LAV_MUXER_MAX_STREAMS) {
+      if (lm->lm_last_dts[st->index] != AV_NOPTS_VALUE &&
+          packet.dts <= lm->lm_last_dts[st->index]) {
+        if (tofree && tofree != pktbuf_ptr(pkt->pkt_payload))
+          av_free(tofree);
+        rc = 0;
+        break;
+      }
+      lm->lm_last_dts[st->index] = packet.dts;
+    }
+
     if((rc = av_interleaved_write_frame(oc, &packet)))
       tvhwarn(LS_LIBAV,  "Failed to write frame");
 
@@ -755,6 +771,8 @@ lav_muxer_create(const muxer_config_t *m_cfg,
   lm->lm_oc->oformat = fmt;
   lm->lm_fd          = -1;
   lm->lm_init        = 0;
+  for (int i = 0; i < LAV_MUXER_MAX_STREAMS; i++)
+    lm->lm_last_dts[i] = AV_NOPTS_VALUE;
 
   return (muxer_t*)lm;
 }
