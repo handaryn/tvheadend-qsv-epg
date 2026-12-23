@@ -600,16 +600,19 @@ lav_muxer_write_pkt(muxer_t *m, streaming_message_type_t smt, void *data)
     if(!SCT_ISVIDEO(pkt->pkt_type) || pkt->v.pkt_frametype < PKT_P_FRAME)
       packet.flags |= AV_PKT_FLAG_KEY;
 
-    /* Drop duplicate or non-monotonic DTS packets before libavformat aborts the stream */
+    /* Drop non-monotonic DTS packets (mirroring libavformat's strictness) and clamp pts < dts */
     if (packet.dts != AV_NOPTS_VALUE &&
         st->index >= 0 && st->index < LAV_MUXER_MAX_STREAMS) {
-      if (lm->lm_last_dts[st->index] != AV_NOPTS_VALUE &&
-          packet.dts <= lm->lm_last_dts[st->index]) {
-        if (tofree && tofree != pktbuf_ptr(pkt->pkt_payload))
-          av_free(tofree);
+      int64_t last = lm->lm_last_dts[st->index];
+      int strict = !(oc->oformat->flags & AVFMT_TS_NONSTRICT) &&
+                   st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE;
+      if (last != AV_NOPTS_VALUE &&
+          (packet.dts < last || (strict && packet.dts == last))) {
         rc = 0;
         break;
       }
+      if (packet.pts != AV_NOPTS_VALUE && packet.pts < packet.dts)
+        packet.pts = packet.dts;
       lm->lm_last_dts[st->index] = packet.dts;
     }
 
